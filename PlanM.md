@@ -14,9 +14,9 @@ the detail lives in `ROADMAP.md` (forward), `checklist.md` (done), `plan.md` (v1
 | `DELETED` | removed from the plan — either moved to another milestone or judged unnecessary |
 | `DEFERRED` | deliberately not built; has a named trigger for when it becomes worth it |
 
-Next up: **M3 — Survival loop**. Steps 1–2 (`Health + hunger bars`, `Damage sources`) are
-**done**; step 3 candidate is `Death + respawn` (0 HP must actually do something now that a fall
-can kill you). `Eating` needs a food item, so it comes after or with `Death + respawn`.
+Next up: **M3 — Survival loop**. Steps 1–4 (`Health + hunger bars`, `Damage sources`,
+`Eating`, `Death + respawn`) are **done**; step 5 candidate is `Mob base` (the player's
+per-axis collision and `Hurt()` are the reuse points). `Spawning` still waits on M4 light levels.
 
 ---
 
@@ -74,7 +74,7 @@ can kill you). `Eating` needs a food item, so it comes after or with `Death + re
 | Tool atlas icons | `DONE` | procedural `DrawToolTile`, `TILES` 9 → 12 |
 | Crafting recipe table | `EDITED` | **shaped only**. Shapeless form `DELETED`; 3×3 makes it redundant |
 | Crafting 3×3 grid UI + result slot | `DONE` | consumed when the result is *taken* |
-| Recipe **mirroring** (left/right-handed axe) | `PENDING` | small backlog; a `BoundingCells` variant |
+| Recipe **mirroring** (left/right-handed axe) | `DONE` | `MatchRecipe` compares the horizontal mirror too; vertical flips still rejected |
 | Ingredient tags (`any_plank`) | `DEFERRED` | write it at ~50 recipes, not 5 |
 | Item drops (gravity, pickup, despawn) | `DONE` | |
 | `BlockDrop`: grass→dirt, leaves→nothing | `EDITED` | planned cobblestone-from-stone and saplings → **same-block** drops. `DELETED` until those ids exist |
@@ -83,16 +83,16 @@ can kill you). `Eating` needs a food item, so it comes after or with `Death + re
 | Bench harness | `EDITED` | old time-scaled sweep measured its own feedback loop; now fixed 0.5/frame + `chunks=`/`meshed=` + `bench.png` |
 | Torch recipe | `DELETED` | moved to **M4** — a torch without a light engine is a block that does nothing |
 | Inventory / crafting-grid **save** | `PENDING` | `world.dat` stores block edits only. Belongs with M3's player save |
-| Stick slot icon | `PENDING` | only item still falling back to shrinking text |
+| Stick slot icon | `DONE` | `TILE_STICK`, so every item has an atlas icon; no text fallback left |
 
-## M3 — survival loop — **pending, nothing started**
+## M3 — survival loop — **in progress (steps 1–4 done)**
 
 | Plan item | Status |
 |---|---|
 | Health + hunger bars | `DONE` — `TickSurvival`, regen/starvation/walk-drain, HUD bars |
 | Damage sources (fall / drowning / invuln window) | `EDITED` — shipped fall damage + 0.5 s invuln window + 1.5 s regen hold, all through one `Hurt()`; **drowning deferred to M4** (no water block to test) |
-| Eating (right-click food) | `PENDING` — hunger exists and is the thing food must restore |
-| Death + respawn (drop inventory, death screen) | `PENDING` — health hits 0 with no consequence until this lands |
+| Eating (right-click food) | `EDITED` — shipped as **apples from leaves** (1 in 8) + `EatFood`, not a recipe. MC's 0.5% leaf drop is unfun with no oak forests yet |
+| Death + respawn (drop inventory, death screen) | `DONE` — one `health <= 0` check calls `Die()`: drops inventory + grid + cursor where you fell, freezes sim, death screen with Respawn/Enter. `Respawn()` reuses `RespawnPlayer()` |
 | Mob base (`Entity`, reuse per-axis collision) | `PENDING` |
 | Passive mobs (random-walk AI) | `PENDING` |
 | Hostile mobs (chase, contact damage, knockback) | `PENDING` |

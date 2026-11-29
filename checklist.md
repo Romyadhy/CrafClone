@@ -173,7 +173,41 @@
      mob added in M3 cannot forget the rule. The main loop also stops ticking the damage timers in
      creative so a stale flash cannot survive the mode toggle.
      **Deliberately not in this step:** drowning - it needs M4 water, and there is no water block
-     to test against. Death at 0 HP is still the next item.
+     to test against. Death at 0 HP was still the next item then — it shipped in step 4 below.
+
+## M3 step 3 "eating" + step 4 "death + respawn" (done)- [x] Step 13.1 — Eating. `ITEM_APPLE` (id 20) + `TILE_APPLE` (13th atlas tile, drawn
+      procedurally like the tools: round body, stem, leaf, highlight). `EatFood(ItemStack&, float &hunger)`
+      is a pure-ish helper: 4 hunger per apple, refuses at full hunger (MC's rule, also stops a
+      misclick wasting a stack), consumes exactly one and clears the stack at zero.
+      Wired to RMB **only when the held item is food**, so it can never fight placement.
+      Source: leaves drop an apple 1 in 8 in survival. MC's 0.5% would be unreachable here.
+- [x] Step 13.2 — Death + respawn. `Die()` runs from the one `player.health <= 0` check that
+      follows the survival tick — starvation bypasses `Hurt`, so a check inside `Hurt` alone
+      would have missed it. Drops inventory + crafting grid + cursor stack at the death spot,
+      freezes the sim (`dead` gates `UpdatePlayer`, the survival tick and the interaction
+      block), draws a death screen (Respawn button, Enter, gamepad A) and `Respawn()` restores
+      both stats and the spawn position.
+      `RespawnPlayer()` was extracted from the startup spawn scan and is now shared by the void
+      reset — which previously teleported to `{8, 60, 8}` and therefore *charged fall damage for
+      the teleport*, since `fallPeakY` was set to the high position. Respawn also zeroes the
+      fall peak, so you can never die from the respawn itself.
+      Pickup is suppressed while `dead`, or `UpdateDrops` would vacuum the death drop back up
+      during the death screen (the player is still standing on it).
+      `-selftest` pins: eat/refuse/non-food/clamp, and death → 3 dropped stacks summing to 8
+      items with an empty inventory/grid/cursor, then respawn at the surface with full stats.
+- [x] Bench after M3 steps 3–4: worst streaming frame 12.1 / 13.6 / 15.8 / 24.1 / 32.6 ms
+      across five runs (261 chunks, 211 meshed). Noisy — see the "Known ceilings" note on this
+      machine's jitter; the changes touch no per-frame world code (a handful of bool tests).
+
+## M2 leftovers cleaned up (done)
+- [x] Step 14.1 — Stick tile. `TILES` 13 → 14 with `TILE_STICK` drawn as one outlined diagonal.
+      `ItemTile(ITEM_STICK)` now returns it, so **no item falls back to shrinking text any more**.
+      Verified by screenshot: readable at 48 px in the hotbar.
+- [x] Step 14.2 — Recipe mirroring. `MatchRecipe` now accepts the **horizontal** mirror of a
+      pattern (`gw - 1 - x`), so the axe can be built right-handed. Vertical flips are still
+      rejected — a vertically flipped tool is a different item, not a mirror. Both loops run
+      without early exit (`same`/`mirrored` accumulate), so a match on either axis wins.
+      `-selftest` pins: the right-handed axe matches, and a diagonal plank+stick pair does not.
 
 ## Known ceilings
 - `-bench` worst frame ~8–10 ms at render distance 8 (261 chunks, 211 meshed). **This is not
@@ -200,19 +234,22 @@
 - **Tools have one durability value each (64) and one speed multiplier (4×).** No material
   tiers. `ponytail:` deliberate — the per-material table is a 3-line change to `ToolMaxDamage`
   once a second tier actually exists.
-- **Recipes have no mirroring, no shapeless form, no ingredient tags.** The axe must be built
-  left-handed; there is no "any plank" tag. Fine for 5 recipes, needs a real ingredient type
-  before there are 50.
+- **Recipes match the horizontal mirror, but there is still no shapeless form and no ingredient
+  tags.** Fine for 5 recipes, needs a real ingredient type before there are 50.
 - **Inventory and crafting grid are not saved.** `world.dat` holds block edits only; the
   inventory is rebuilt at startup with the starter stack. Should be written together with
   M3's health/hunger so the player file format is defined once.
-- `ItemTile()` has no icon for `ITEM_STICK`, so it falls back to shrinking text in a slot. The
-  only item in the game still doing that.
+- **`ItemTile()` has an icon for every item** (stick was the last text fallback, fixed in
+  Step 14.1).
+- **One food item (apple) and one food source (leaf drop).** `FOOD_VALUE` is a single constant,
+  there is no saturation, no eating animation and no eating time — RMB is instant. Add a food
+  table when there is a second food type.
+- **Death has no cause message and no respawn animation.** The screen says "You died!" only;
+  the last damage source is not tracked. Add a `deathCause` string when mobs exist.
 
 ## Backlog (not done)
-**M2 leftovers (small):** a drawn stick tile; mirror matching in `MatchRecipe`; a torch recipe
-(would need a light emitter, so it belongs with M4 lighting).
-Then M3 survival: health/hunger, damage, eating, death/respawn, mobs.
+**M2 leftovers:** a torch recipe (would need a light emitter, so M4 lighting).
+Then M3 survival: mob base, passive mobs, hostile mobs, spawning (needs M4 light), player save.
 Then M4 content: block shapes, light propagation, torches, water, biomes, ores, plants,
 structures. Then M5 perf: frustum culling, greedy meshing, threads, file split, chunk save
 format. Then M6 multiplayer.

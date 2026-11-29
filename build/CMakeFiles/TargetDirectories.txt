@@ -1,3 +1,3 @@
-/run/media/romy/DATA/Document/C++/GAME3D/CrafClone/build/CMakeFiles/CrafClone.dir
-/run/media/romy/DATA/Document/C++/GAME3D/CrafClone/build/CMakeFiles/edit_cache.dir
-/run/media/romy/DATA/Document/C++/GAME3D/CrafClone/build/CMakeFiles/rebuild_cache.dir
+/home/romy/Documents/project/CrafClone/build/CMakeFiles/CrafClone.dir
+/home/romy/Documents/project/CrafClone/build/CMakeFiles/edit_cache.dir
+/home/romy/Documents/project/CrafClone/build/CMakeFiles/rebuild_cache.dir

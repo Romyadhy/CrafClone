@@ -83,16 +83,17 @@ static float TerrainHeight(int wx, int wz) {
 
 // ---------- atlas ----------
 // tiles: 0 grass_top 1 grass_side 2 dirt 3 stone 4 sand 5 wood_side 6 wood_top 7 leaves 8 plank
-//        9 pickaxe 10 axe 11 shovel (item icons only, never sampled by world geometry)
-const int TILE = 16, BLOCK_TILES = 9, TILES = 12;
-const int TILE_PICKAXE = 9, TILE_AXE = 10, TILE_SHOVEL = 11;
+//        9 pickaxe 10 axe 11 shovel 12 apple 13 stick (item icons only, never sampled by geometry)
+const int TILE = 16, BLOCK_TILES = 9, TILES = 14;
+const int TILE_PICKAXE = 9, TILE_AXE = 10, TILE_SHOVEL = 11, TILE_APPLE = 12, TILE_STICK = 13;
 
 // tile base colours, shared by the atlas and the break particles
 static const Color ATLAS_BASE[TILES] = {
     {95, 159, 53, 255},   {134, 96, 67, 255},   {134, 96, 67, 255},
     {128, 128, 128, 255}, {219, 207, 163, 255}, {104, 78, 47, 255},
     {160, 130, 90, 255},  {60, 120, 45, 255},   {170, 133, 85, 255},
-    {150, 150, 155, 255}, {150, 150, 155, 255}, {150, 150, 155, 255}};
+    {150, 150, 155, 255}, {150, 150, 155, 255}, {150, 150, 155, 255},
+    {200, 40, 40, 255},   {150, 115, 70, 255}};
 
 static const Color HANDLE_COL = {120, 84, 50, 255};
 static const Color OUTLINE_COL = {45, 45, 50, 255};
@@ -146,6 +147,18 @@ static Texture2D MakeAtlas() {
   DrawToolTile(img, TILE_PICKAXE, TILE_PICKAXE);
   DrawToolTile(img, TILE_AXE, TILE_AXE);
   DrawToolTile(img, TILE_SHOVEL, TILE_SHOVEL);
+  // apple: outlined round body, stem and leaf. Same trick as the tools — bold shapes, because
+  // a 5 px blob at 48 px in a slot is unreadable.
+  int ax = TILE_APPLE * TILE;
+  ImageDrawCircle(&img, ax + 8, 10, 6, OUTLINE_COL);
+  ImageDrawCircle(&img, ax + 8, 9, 5, ATLAS_BASE[TILE_APPLE]);
+  ImageDrawRectangle(&img, ax + 7, 1, 2, 4, OUTLINE_COL);
+  ImageDrawRectangle(&img, ax + 9, 2, 4, 2, {80, 150, 60, 255});
+  ImageDrawPixel(&img, ax + 6, 7, {240, 130, 130, 255});
+  // stick: one diagonal line, outlined. Two straight lines would read as a "1" in a slot.
+  int sx = TILE_STICK * TILE;
+  for (int i = 0; i < 3; i++)
+    ImageDrawLine(&img, sx + 3 + i, 14, sx + 11 + i, 2, (i == 0 || i == 2) ? OUTLINE_COL : ATLAS_BASE[TILE_STICK]);
   Texture2D t = LoadTextureFromImage(img);
   UnloadImage(img);
   SetTextureFilter(t, TEXTURE_FILTER_POINT);
@@ -670,6 +683,7 @@ struct Player {
   float health = 20.0f, hunger = 20.0f;   // Minecraft units: 10 hearts, 10 haunches
 };
 Player player;
+bool dead = false;   // health hit 0: sim frozen, death screen up, inventory on the floor
 
 const float PW = 0.3f, PH = 1.8f, EYE = 1.62f, GRAVITY = 25.0f, JUMP = 8.0f;
 const float WALK = 5.0f, FLY_SPEED = 14.0f, SENS = 0.003f;
@@ -747,6 +761,22 @@ static bool CollidesAt(Vector3 p) {
 static bool AABBOverlapsBlock(Vector3 p, int bx, int by, int bz) {
   return (p.x - PW < bx + 1 && p.x + PW > bx && p.y < by + 1 &&
           p.y + PH > by && p.z - PW < bz + 1 && p.z + PW > bz);
+}
+
+// Put the player on the spawn surface with no velocity and no inherited fall. Used by the
+// void reset and by respawn, so a teleport can never turn into 30 blocks of fall damage
+// (the old void reset dropped you from y=60 and charged for the whole drop).
+static void RespawnPlayer() {
+  if (chunks.find(ChunkKey(0, 0)) == chunks.end()) LoadChunk(0, 0);   // scan needs blocks
+  player.pos = Vector3{8.5f, 60.0f, 8.5f};
+  for (int y = CY - 1; y >= 0; y--)
+    if (SolidAt(8, y, 8)) { player.pos.y = (float)y + 1.001f; break; }
+  player.vel = Vector3{0, 0, 0};
+  player.fly = false;
+  fallPeakY = player.pos.y;
+  invulnTimer = 0.0f;
+  regenHold = 0.0f;
+  hurtFlash = 0.0f;
 }
 
 static Vector3 ForwardVec(float yaw, float pitch) {
@@ -836,11 +866,7 @@ static float UpdatePlayer(float dt) {
       fallPeakY = fmaxf(fallPeakY, player.pos.y);
     }
   }
-  if (player.pos.y < -20) {
-    player.pos = Vector3{8, 60, 8};
-    player.vel = Vector3{0, 0, 0};
-    fallPeakY = player.pos.y;
-  }
+  if (player.pos.y < -20) RespawnPlayer();
   return moved;
 }
 
@@ -959,6 +985,7 @@ enum Item : unsigned char {
   ITEM_PICKAXE,
   ITEM_AXE,
   ITEM_SHOVEL,
+  ITEM_APPLE,
 };
 
 struct ItemStack {
@@ -1033,6 +1060,8 @@ static int ItemTile(unsigned char it) {
     case ITEM_PICKAXE: return TILE_PICKAXE;
     case ITEM_AXE: return TILE_AXE;
     case ITEM_SHOVEL: return TILE_SHOVEL;
+    case ITEM_APPLE: return TILE_APPLE;
+    case ITEM_STICK: return TILE_STICK;
   }
   return -1;
 }
@@ -1050,14 +1079,27 @@ static const char *ItemName(unsigned char it) {
     case ITEM_PICKAXE: return "Pickaxe";
     case ITEM_AXE: return "Axe";
     case ITEM_SHOVEL: return "Shovel";
+    case ITEM_APPLE: return "Apple";
   }
   return "?";
+}
+
+// ---------- food (M3 step 3) ----------
+// One apple refills FOOD_VALUE hunger (MC: 4). Right-click while holding one. The full-hunger
+// refusal is MC's rule and it also stops a misclick from wasting the stack.
+const float FOOD_VALUE = 4.0f;
+
+static bool EatFood(ItemStack &s, float &hunger) {
+  if (s.item != ITEM_APPLE || s.count == 0 || hunger >= MAX_STAT) return false;
+  hunger = Clamp(hunger + FOOD_VALUE, 0.0f, MAX_STAT);
+  if (--s.count == 0) s = ItemStack{};
+  return true;
 }
 
 // fill the inventory with a full stack of every block, the old creative hotbar behaviour
 static void GiveStarterItems() {
   for (int i = 0; i < INV_SLOTS; i++) inv[i] = ItemStack{};
-  const unsigned char start[] = {GRASS, DIRT, STONE, SAND, WOOD, LEAVES, PLANK};
+  const unsigned char start[] = {GRASS, DIRT, STONE, SAND, WOOD, LEAVES, PLANK, ITEM_APPLE};
   for (int i = 0; i < (int)(sizeof(start) / sizeof(start[0])); i++) {
     inv[i].item = start[i];
     inv[i].count = MAX_STACK;
@@ -1174,11 +1216,16 @@ static int MatchRecipe(const unsigned char grid[CRAFT_SLOTS]) {
     int pw = 0, ph = 0;
     if (!BoundingCells(RECIPES[r].in, p, pw, ph)) continue;
     if (pw != gw || ph != gh) continue;
-    bool same = true;
-    for (int y = 0; y < gh && same; y++)
-      for (int x = 0; x < gw && same; x++)
-        if (p[y * CRAFT_W + x] != g[y * CRAFT_W + x]) same = false;
-    if (same) return r;
+    bool same = true, mirrored = true;
+    for (int y = 0; y < gh; y++)
+      for (int x = 0; x < gw; x++) {
+        unsigned char gv = g[y * CRAFT_W + x];
+        if (p[y * CRAFT_W + x] != gv) same = false;
+        // MC matches the left/right mirror too, so one axe pattern serves both hands.
+        // Only the X axis: a vertically flipped tool is a different item, not a mirror.
+        if (p[y * CRAFT_W + (gw - 1 - x)] != gv) mirrored = false;
+      }
+    if (same || mirrored) return r;
   }
   return -1;
 }
@@ -1270,7 +1317,8 @@ static void UpdateDrops(float dt, Vector3 playerFeet) {
     }
     // pickup: only after a short delay so drops don't teleport into you instantly
     // pickup only in survival; creative drops would pile up forever since nothing is consumed
-    bool take = !cfg.creative && d.age > 0.25f && Vector3Distance(d.pos, mid) < 1.6f;
+    // and not while dead, or the death drop would be vacuumed back up before the screen shows
+    bool take = !cfg.creative && !dead && d.age > 0.25f && Vector3Distance(d.pos, mid) < 1.6f;
     if (take) {
       if (AddItem(d.item, d.count) == 0) {
         PlayVaried(sfxStep, 0.25f, 0.2f);
@@ -1567,6 +1615,41 @@ static void ReturnCraftGrid() {
   }
 }
 
+// ---------- death + respawn (M3 step 4) ----------
+// Everything the player carries goes on the floor where they died, like MC. Same "never
+// silently destroy items" rule as CloseInventory/ReturnCraftGrid.
+static void DropAllItems() {
+  int x = (int)floorf(player.pos.x), y = (int)floorf(player.pos.y), z = (int)floorf(player.pos.z);
+  for (ItemStack &s : inv)
+    if (s.count) { SpawnDrop(s.item, s.count, x, y, z); s = ItemStack{}; }
+  for (ItemStack &s : craftGrid)
+    if (s.count) { SpawnDrop(s.item, s.count, x, y, z); s = ItemStack{}; }
+  if (cursorStack.count) {
+    SpawnDrop(cursorStack.item, cursorStack.count, x, y, z);
+    cursorStack = ItemStack{};
+  }
+}
+
+// Called from the one place health is checked after a tick, so every damage source (and the
+// starvation DoT that bypasses Hurt) routes here. The death screen owns the sim until Respawn().
+static void Die() {
+  dead = true;
+  player.health = 0.0f;
+  DropAllItems();
+  invOpen = false;
+  EnableCursor();
+  PlayVaried(sfxBreak, 0.6f, 0.3f);   // a low thud; no death sample to load
+}
+
+static void Respawn() {
+  dead = false;
+  RespawnPlayer();                    // surface, velocity zeroed, no inherited fall charge
+  player.health = MAX_STAT;
+  player.hunger = MAX_STAT;
+  invulnTimer = INVULN_TIME;          // a moment of grace in case something sits on the spawn
+  DisableCursor();
+}
+
 // ---------- held item view ----------
 // ponytail: a 2D textured quad of the selected block, not a 3D model. Swap in a mesh if
 // the flat look stops reading. Drawn after EndMode3D so there is no depth fighting.
@@ -1665,6 +1748,21 @@ static bool DrawPauseMenu(bool &borderless, bool &resume) {
   if (Button(rQ, "Save and quit")) quit = true;
   DrawText("Esc resumes  -  settings are saved on exit", cx, y + h + 20, 16, DARKGRAY);
   return quit;
+}
+
+// returns true when the player clicked Respawn
+static bool DrawDeathScreen() {
+  int sw = GetScreenWidth(), sh = GetScreenHeight();
+  DrawRectangle(0, 0, sw, sh, Fade(Color{90, 0, 0, 255}, 0.45f));
+  const char *title = "You died!";
+  DrawText(title, (sw - MeasureText(title, 56)) / 2, sh / 2 - 120, 56, RAYWHITE);
+  const char *sub = "Your items are on the floor where you fell.";
+  DrawText(sub, (sw - MeasureText(sub, 20)) / 2, sh / 2 - 50, 20, LIGHTGRAY);
+  Rectangle r = {(float)(sw / 2 - 120), (float)(sh / 2 + 10), 240, 48};
+  bool go = Button(r, "Respawn");
+  DrawText("Enter also respawns", (sw - MeasureText("Enter also respawns", 16)) / 2,
+           sh / 2 + 70, 16, DARKGRAY);
+  return go || IsKeyPressed(KEY_ENTER) || GPBtnPressed(GAMEPAD_BUTTON_RIGHT_FACE_DOWN);
 }
 
 // ---------- selftest ----------
@@ -1801,6 +1899,50 @@ static int SelfTest() {
     player.health = 20.0f; invulnTimer = 0.0f; regenHold = 0.0f; hurtFlash = 0.0f;
   }
 
+  // food: an apple refills hunger, refuses at full, and empties the stack exactly
+  {
+    ItemStack a{ITEM_APPLE, 2, 0};
+    float hg = 10.0f;
+    check(EatFood(a, hg) && hg == 14.0f && a.count == 1, "apple restores hunger and is consumed");
+    check(EatFood(a, hg) && hg == 18.0f && a.count == 0 && a.item == ITEM_NONE, "last apple clears the stack");
+    ItemStack full{ITEM_APPLE, 3, 0};
+    float hgFull = MAX_STAT;
+    check(!EatFood(full, hgFull) && full.count == 3, "no eating at full hunger");
+    ItemStack rock{STONE, 3, 0};
+    float hgRock = 5.0f;
+    check(!EatFood(rock, hgRock) && rock.count == 3, "non-food is not eaten");
+    ItemStack cap{ITEM_APPLE, 1, 0};
+    float hgCap = 19.0f;
+    check(EatFood(cap, hgCap) && hgCap == MAX_STAT, "hunger clamps at 20, not 23");
+  }
+
+  // death: inventory, crafting grid and cursor all land on the floor; respawn restores the player
+  {
+    drops.clear();
+    for (int i = 0; i < INV_SLOTS; i++) inv[i] = ItemStack{};
+    for (int i = 0; i < CRAFT_SLOTS; i++) craftGrid[i] = ItemStack{};
+    cursorStack = ItemStack{};
+    inv[0] = ItemStack{STONE, 5, 0};
+    craftGrid[4] = ItemStack{WOOD, 2, 0};
+    cursorStack = ItemStack{ITEM_APPLE, 1, 0};
+    player.pos = Vector3{8.5f, 40.0f, 8.5f};
+    Die();
+    check(dead && CountItem(STONE) == 0 && craftGrid[4].count == 0 && cursorStack.count == 0,
+          "death empties inventory, grid and cursor");
+    check(drops.size() == 3, "death drops every stack, none silently lost");
+    int dropped = 0;
+    for (const Drop &d : drops) dropped += d.count;
+    check(dropped == 8, "dropped counts add up (5 stone + 2 wood + 1 apple)");
+
+    player.hunger = 3.0f;
+    Respawn();
+    check(!dead && player.health == MAX_STAT && player.hunger == MAX_STAT, "respawn restores both stats");
+    check(player.pos.x == 8.5f && player.pos.z == 8.5f && player.pos.y < 60.0f && player.vel.y == 0.0f,
+          "respawn stands on the spawn surface, at rest");
+    check(fabsf(fallPeakY - player.pos.y) < 1e-4f, "respawn clears the fall peak (no teleport damage)");
+    drops.clear();
+  }
+
   // tool rules: stone is gated behind the pickaxe, and a matching tool is faster
   check(BreakTime(STONE, ITEM_NONE) < 0.0f, "bare hands cannot harvest stone");
   check(BreakTime(STONE, ITEM_AXE) < 0.0f, "axe is not a pickaxe");
@@ -1855,6 +1997,18 @@ static int SelfTest() {
     pick2[0] = PLANK; pick2[1] = PLANK;
     pick2[3] = ITEM_STICK; pick2[6] = ITEM_STICK;
     check(MatchRecipe(pick2) < 0, "a 2-wide shape is not the 3-wide pickaxe");
+
+    // right-handed axe: the mirror of the axe pattern must match the same recipe
+    unsigned char axeR[CRAFT_SLOTS] = {0};
+    axeR[0] = PLANK; axeR[1] = PLANK;   // PP_
+    axeR[3] = ITEM_STICK; axeR[4] = PLANK;   // SP_
+    axeR[6] = ITEM_STICK;                    // S__
+    int ra = MatchRecipe(axeR);
+    check(ra >= 0 && RECIPES[ra].out == ITEM_AXE, "mirrored (right-handed) axe matches");
+    // and the mirror must not make an unrelated shape match
+    unsigned char notAxe[CRAFT_SLOTS] = {0};
+    notAxe[0] = PLANK; notAxe[4] = ITEM_STICK;   // P at (0,0), S at centre
+    check(MatchRecipe(notAxe) < 0, "a diagonal pair is not a tool");
 
     // consume one of each filled cell
     ItemStack grid[CRAFT_SLOTS];
@@ -1925,9 +2079,7 @@ int main(int argc, char **argv) {
 
   LoadEdits();
 
-  LoadChunk(0, 0);   // spawn chunk first so the surface scan can see blocks
-  for (int y = CY - 1; y >= 0; y--)
-    if (SolidAt(8, y, 8)) { player.pos = Vector3{8.5f, (float)y + 1.001f, 8.5f}; break; }
+  RespawnPlayer();   // spawn chunk + surface scan, shared with death respawn and the void reset
 
   int lastCX = 0, lastCZ = 0;
   bool borderless = false;
@@ -1956,7 +2108,7 @@ int main(int argc, char **argv) {
       if (invOpen) {                         // Esc closes the inventory before the pause menu
         CloseInventory();
         DisableCursor();
-      } else {
+      } else if (!dead) {                    // the death screen owns input; Esc must not hide it
         paused = !paused;
         if (paused) EnableCursor(); else DisableCursor();
       }
@@ -1978,12 +2130,18 @@ int main(int argc, char **argv) {
     if (!paused) {
       dayTime = fmodf(dayTime + dt / DAY_LENGTH, 1.0f);
       float moved = 0.0f;
-      if (!invOpen) moved = UpdatePlayer(dt);   // inventory freezes movement but not the world
+      // dead and inventory both freeze the player; the world (drops, particles) keeps running
+      if (!invOpen && !dead) moved = UpdatePlayer(dt);
       // creative: no metabolism and no damage (it already skips item consumption)
-      if (!cfg.creative) {
+      if (!cfg.creative && !dead) {
         if (invulnTimer > 0.0f) invulnTimer = fmaxf(0.0f, invulnTimer - dt);
         if (regenHold > 0.0f) regenHold = fmaxf(0.0f, regenHold - dt);
         if (!invOpen) TickSurvival(dt, moved, regenHold, player.health, player.hunger);
+        if (player.health <= 0.0f) {
+          Die();                 // one check after the only place health can drop
+          mining = false;        // and drop the held mining progress, or the bar freezes on screen
+          mineT = 0.0f;
+        }
       }
       UpdateParticles(dt);
       UpdateDrops(dt, player.pos);
@@ -2002,7 +2160,16 @@ int main(int argc, char **argv) {
     Vector3 dir = ForwardVec(player.yaw, player.pitch);
     RayHit hit = RaycastVoxel(eye, dir, 6.0f);
 
-    bool uiBlocking = paused || invOpen;
+    bool uiBlocking = paused || invOpen || dead;
+
+    // M3 step 3: eating. Right-click a food item anywhere (no target needed) and it restores
+    // hunger. Placing still works because food is not a block item.
+    if (!uiBlocking && IsMouseButtonPressed(MOUSE_BUTTON_RIGHT) &&
+        EatFood(inv[hotbarSel], player.hunger)) {
+      PlayVaried(sfxStep, 0.35f, 0.15f);
+      swing = 1.0f;
+    }
+
     if (!uiBlocking && hit.hit) {
       if (IsMouseButtonDown(MOUSE_BUTTON_LEFT) || GetGamepadAxisMovement(GP, GAMEPAD_AXIS_RIGHT_TRIGGER) > 0.5f) {
         if (!mining || mineX != hit.x || mineY != hit.y || mineZ != hit.z) {
@@ -2024,6 +2191,10 @@ int main(int argc, char **argv) {
             SpawnBreakParticles(b, hit.x, hit.y, hit.z);
             if (!cfg.creative) {
               SpawnDrop(BlockDrop(b), 1, hit.x, hit.y, hit.z);   // creative gives no drops
+              // ponytail: the only food source. MC's 0.5% is unfun without a world full of
+              // oak; 1 in 8 keeps eating reachable. Move to a real drop table with more food.
+              if (b == LEAVES && GetRandomValue(0, 7) == 0)
+                SpawnDrop(ITEM_APPLE, 1, hit.x, hit.y, hit.z);
               if (WearHeldTool()) {
                 PlayVaried(sfxBreak, 0.35f, 0.3f);   // the tool shattered
                 swing = 1.0f;
@@ -2057,7 +2228,7 @@ int main(int argc, char **argv) {
       mining = false;
       mineT = 0.0f;
     }
-    if (!paused) {
+    if (!paused && !dead) {
       if (IsKeyPressed(KEY_E) || GPBtnPressed(GAMEPAD_BUTTON_RIGHT_FACE_UP)) {
         invOpen = !invOpen;
         if (invOpen) EnableCursor(); else { CloseInventory(); DisableCursor(); }
@@ -2131,7 +2302,7 @@ int main(int argc, char **argv) {
                                  (float)(kv.second->cz * CZ)));
     DrawParticles();
     DrawDrops();
-    if (hit.hit)
+    if (hit.hit && !dead)
       DrawCubeWires(Vector3{hit.x + 0.5f, hit.y + 0.5f, hit.z + 0.5f}, 1.002f,
                     1.002f, 1.002f, (bright > 0.5f) ? BLACK : RAYWHITE);
     EndMode3D();
@@ -2153,13 +2324,15 @@ int main(int argc, char **argv) {
 
     // crosshair: white core over a dark outline so it reads on any background
     int hx = GetScreenWidth() / 2, hy = GetScreenHeight() / 2;
-    DrawLine(hx - 11, hy, hx + 11, hy, Fade(BLACK, 0.5f));
-    DrawLine(hx, hy - 11, hx, hy + 11, Fade(BLACK, 0.5f));
-    DrawLine(hx - 10, hy, hx + 10, hy, RAYWHITE);
-    DrawLine(hx, hy - 10, hx, hy + 10, RAYWHITE);
+    if (!dead) {
+      DrawLine(hx - 11, hy, hx + 11, hy, Fade(BLACK, 0.5f));
+      DrawLine(hx, hy - 11, hx, hy + 11, Fade(BLACK, 0.5f));
+      DrawLine(hx - 10, hy, hx + 10, hy, RAYWHITE);
+      DrawLine(hx, hy - 10, hx, hy + 10, RAYWHITE);
+    }
 
     // mining progress bar under the crosshair
-    if (mining && hit.hit) {
+    if (mining && hit.hit && !dead) {
       unsigned char b = GetBlockWorld(mineX, mineY, mineZ);
       float total = cfg.creative ? 0.001f : BreakTime(b, inv[hotbarSel].item);
       if (total <= 0.0f) total = 0.001f;
@@ -2170,19 +2343,21 @@ int main(int argc, char **argv) {
 
     if (invOpen) {
       DrawInventory();
-    } else if (!paused) {
+    } else if (paused) {
+      bool resume = false;
+      if (DrawPauseMenu(borderless, resume)) break;   // Save and quit
+      if (resume) { paused = false; DisableCursor(); }
+    } else if (dead) {
+      if (DrawDeathScreen()) Respawn();   // one place owns the death-screen input
+    } else {
       DrawHeldItem(swing);
       DrawHotbar(hotbarSel, hotbarAlpha);
       if (!cfg.creative) DrawStatusBars(hotbarAlpha);
       DrawFPS(10, 10);
-      DrawText(TextFormat("%s  LMB mine  RMB place  E inv  C creative(%s)  1-9/wheel  F fly(%s)  Esc menu",
+      DrawText(TextFormat("%s  LMB mine  RMB place/eat  E inv  C creative(%s)  1-9/wheel  F fly(%s)  Esc menu",
                           cfg.creative ? "CREATIVE" : "SURVIVAL", cfg.creative ? "on" : "off",
                           player.fly ? "on" : "off"),
                10, 40, 18, Fade(DARKGRAY, hotbarAlpha));
-    } else {
-      bool resume = false;
-      if (DrawPauseMenu(borderless, resume)) break;   // Save and quit
-      if (resume) { paused = false; DisableCursor(); }
     }
     EndDrawing();
 
