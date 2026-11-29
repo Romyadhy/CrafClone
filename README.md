@@ -8,12 +8,13 @@ mechanics — no engine, no asset pipeline, no game framework.
 
 ## What it does
 
-- **Infinite terrain** — value-noise heightmap, caves, trees, sand beaches, bedrock floor,
-  chunks generated and recycled around the player.
+- **Infinite terrain** — value-noise heightmap, caves, trees, bedrock floor, and four biomes
+  (plains, forest, desert, snow) chosen from a temperature/wetness noise pair, so the ground
+  changes as you walk. Chunks generate and recycle around the player.
 - **Chunk meshing** — one mesh per 16×16×96 chunk, exposed faces only, vertex ambient
   occlusion baked into vertex colours.
 - **Player physics** — gravity, jump, AABB collision resolved per axis, fly mode for building.
-- **Building** — DDA voxel raycast, break with per-block mining time, place, 7 block types.
+- **Building** — DDA voxel raycast, break with per-block mining time, place, 8 block types.
 - **Items and tools** — 36-slot inventory, drops with gravity and pickup, pickaxe/axe/shovel
   with a 4× speed bonus and durability, 3×3 crafting grid.
 - **Survival** — health and hunger, fall damage with an invulnerability window, apples from
