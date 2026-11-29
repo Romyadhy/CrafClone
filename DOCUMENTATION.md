@@ -40,9 +40,9 @@ in this repo.
 ## 1. What this program is
 
 A single-file Minecraft-like: an infinite procedural voxel world rendered in first person,
-with walking/jumping physics, block breaking and placing, a 36-slot inventory, timed mining
-with tools and durability, a 3×3 crafting grid, and a survival loop (health/hunger, fall
-damage, apples, wandering and hostile mobs, death and respawn).
+with four biomes, walking/jumping physics, block breaking and placing, a 36-slot inventory,
+timed mining with tools and durability, a 3×3 crafting grid, and a survival loop
+(health/hunger, fall damage, apples, wandering and hostile mobs, death and respawn).
 
 The core idea of any voxel game:
 
@@ -54,6 +54,7 @@ The hard problems, and where this file handles them:
 | Problem | Handled in |
 |---|---|
 | Storing an effectively infinite world without infinite memory | Section 12 + 14 (chunks + streaming) |
+| Making that world vary without a second world model | Section 12 (biomes as a pure function) |
 | Drawing millions of cubes at 60 fps | Section 11 (meshing + face culling) |
 | A player and mobs that collide believably with an array of cubes | Section 15 |
 | Creatures that walk, chase and hurt you without a second physics engine | Section 15 (mobs) |
@@ -143,7 +144,7 @@ block array. `constexpr` means it is computed at compile time and can size thing
 
 ```cpp
 enum Block : unsigned char {
-  AIR = 0, GRASS, DIRT, STONE, SAND, WOOD, LEAVES, PLANK, BLOCK_COUNT
+  AIR = 0, GRASS, DIRT, STONE, SAND, WOOD, LEAVES, PLANK, SNOW, BLOCK_COUNT
 };
 ```
 
@@ -153,8 +154,14 @@ enum Block : unsigned char {
   clears a chunk, and any uninitialized or out-of-bounds block naturally reads as air.
 - The rest auto-increment (GRASS=1, DIRT=2, …). The numeric values do not matter beyond
   `AIR == 0`; they are only compared for equality and used to index the atlas.
-- **`BLOCK_COUNT`** is a sentinel that always equals one past the last block. It is currently
-  unused, but it is the conventional way to size arrays by block type later.
+- **`BLOCK_COUNT`** is a sentinel that always equals one past the last block. Two things read
+  it: `IsBlockItem` (an id below it is placeable) and the atlas guard in `SetBlockWorld`. Adding
+  a block is therefore one enum entry plus one `TileFor` case, and the id stays inside both
+  ranges automatically.
+- **Adding a block is deliberately cheap.** `SNOW` (M4 step 1) needed the enum entry, a
+  `TileFor` case, a `Hardness`, a tool class and an `ItemTile` — five small switch cases, no
+  new pipeline. That is the test of whether the block model is right: a new block should never
+  need new code in the mesher.
 
 **Is this standard?** Yes. A one-byte `enum`-as-block-id is the normal minimal representation.
 Performance-critical engines go further and **bit-pack** (4 bits per block, or "palette
@@ -314,7 +321,10 @@ static float TerrainHeight(int wx, int wz) {
     amp *= 0.5f;
     freq *= 2;
   }
-  return SEA_LEVEL + (h / sum) * 18.0f - 6.0f;
+  // terrain amplitude follows temperature continuously, so a biome edge is a slope
+  float t = TempAt(wx, wz);
+  float range = 18.0f + (t - 0.5f) * 18.0f;   // hot -> 9 (flat desert), cold -> 27 (hills)
+  return SEA_LEVEL + (h / sum) * range - 6.0f;
 }
 ```
 
@@ -323,7 +333,16 @@ octaves: each octave doubles the frequency (finer detail) and halves the amplitu
 influence). Small bumps ride on big hills, which is how real terrain reads.
 
 - Dividing by `sum` normalizes the result back to roughly `[0,1]`.
-- `* 18.0f - 6.0f` maps it to about ±18 blocks around `SEA_LEVEL`.
+- `* range - 6.0f` maps it to about ±`range` blocks around `SEA_LEVEL`.
+
+**Why the amplitude follows `TempAt` and not the biome id.** The obvious version is
+`range = (biome == DESERT) ? 9 : 18`. That produces a **wall**: at the exact column where the
+biome id flips, the height target jumps 9 blocks, and the terrain has a cliff along the whole
+border. Biome ids are discrete; height is continuous, so the height function may only depend on
+continuous inputs. `TempAt` is the same noise that decides the biome, but its *value* slides
+smoothly through the threshold — so the desert is flat, the hills are tall, and the transition
+between them is a slope. `-selftest` pins this: adjacent columns may never step more than 2.5
+blocks, which is roughly the steepest the noise itself gets.
 
 It takes **world** coordinates, not local ones, so neighbouring chunks line up seamlessly —
 the terrain is continuous across chunk borders by construction. This is why terrain has no
@@ -353,9 +372,14 @@ The atlas holds two different kinds of tile, split by `BLOCK_TILES`:
 - **`BLOCK_TILES .. TILES-1`** — item icons (pickaxe, axe, shovel, apple, stick), drawn clean
   with no speckle, because a 16px glyph covered in noise is unreadable.
 
-`TILES` went 9 → 12 for the tool icons and 12 → 14 for the apple and the stick. The two
-constants are kept separate so the speckle loop iterates only over the block range — one number
-controls both the texture width and the loop, so they cannot disagree.
+`TILES` went 9 → 12 for the tool icons, 12 → 14 for the apple and the stick, and 14 → 15 for
+snow. The two constants are kept separate so the speckle loop iterates only over the block range.
+
+**Snow exposed a bug in that split.** Snow is a block *and* its tile lives past the item icons,
+so the old `for (i < BLOCK_TILES)` loop left it as flat white — it looked like an untextured
+surface next to every other speckled block. The loop is now a `speckle(i)` lambda called for the
+block range *plus* `TILE_SNOW` explicitly. The rule to keep: a tile is speckled if and only if
+it is sampled by geometry, and that is not the same as "index < BLOCK_TILES".
 
 `ImageDrawRectangle`, `ImageDrawPixel` fill in each tile's base colour, then add 60 darker
 speckles per tile so the texture is not a flat colour (flat colours look like untextured
@@ -772,15 +796,81 @@ mountaintop could reach the world ceiling and generate a wall of solid to the to
 
 ```cpp
 bool beach = h <= SEA_LEVEL + 1;
+int biome = BiomeAt(wx, wz);
+unsigned char top  = beach ? SAND
+                   : biome == BIOME_DESERT ? SAND
+                   : biome == BIOME_SNOW ? SNOW
+                   : GRASS;
+unsigned char fill = (biome == BIOME_DESERT) ? SAND : DIRT;
 for (int y = 0; y <= h; y++) {
-  unsigned char b = (y == h) ? (beach ? SAND : GRASS)
-                             : (y >= h - 4 ? DIRT : STONE);
+  unsigned char b = (y == h) ? top : (y >= h - 4 ? fill : STONE);
   c->blocks[Idx(x, y, z)] = b;
 }
 ```
 
-The classic **layer stack**: grass on top, a few dirt below, stone under that. Low ground
-becomes sand (beach). This is exactly Minecraft's grass/dirt/stone pattern.
+The classic **layer stack**: a surface block on top, a few fill blocks below, stone under that.
+Low ground becomes sand (beach) in every biome — a beach is a beach.
+
+**The desert's fill is sand too.** Only changing the top block would mean that digging one
+block into a desert reveals dirt, then grass-coloured nothing; the whole point of a desert is
+that it is sand down to the stone. One `fill` variable, and the layer stack stays a single loop.
+
+**Biomes: `BiomeAt(wx, wz)`.**
+
+```cpp
+enum Biome : unsigned char { BIOME_PLAINS = 0, BIOME_FOREST, BIOME_DESERT, BIOME_SNOW };
+
+static float TempAt(int wx, int wz) { return ValueNoise(wx / 200.0f + 37, wz / 200.0f + 71); }
+static float WetAt(int wx, int wz)  { return ValueNoise(wx / 140.0f - 53, wz / 140.0f + 19); }
+
+static int BiomeAt(int wx, int wz) {
+  float t = TempAt(wx, wz), w = WetAt(wx, wz);
+  if (t < 0.34f) return BIOME_DESERT;
+  if (t > 0.68f) return BIOME_SNOW;
+  return w > 0.52f ? BIOME_FOREST : BIOME_PLAINS;
+}
+```
+
+Two smooth noise fields — **temperature** at a 200-block wavelength and **wetness** at 140 —
+cut into four regions. Temperature picks desert (hot) and snow (cold); wetness splits the
+temperate band into plains and forest.
+
+**A biome is a pure function of the world column, not stored state.** That single decision buys
+three things:
+
+- **No seams.** Two neighbouring chunks evaluate the same `BiomeAt` at the same world coordinate
+  and must agree. There is no border to reconcile, and no equivalent of the tree problem in
+  §12. `-selftest` checks determinism directly.
+- **No save migration.** An old `world.dat` contains block edits only; the biomes are
+  regenerated from the same noise, so a save made before biomes existed still loads — the
+  terrain is simply the new terrain with the old edits painted on top.
+- **No memory.** Four bits of information per column, and even those are not stored.
+
+**The one place it must not be discrete is height** — see `TerrainHeight` above.
+
+The wavelength choice is the tuning knob. 200 blocks means a biome is roughly 10–15 chunks
+across: big enough to feel like a place, small enough that a short walk changes it. Shorter
+wavelengths look like a patchwork quilt; longer ones mean you never see a second biome.
+
+**Trees follow the biome for free.** The tree loop only plants on `GRASS` or `SNOW`, and the
+biome chooses the surface block, so a desert is bare without a single line mentioning deserts:
+
+```cpp
+unsigned char ground = c->blocks[Idx(x, h, z)];
+if (h <= SEA_LEVEL + 1 || (ground != GRASS && ground != SNOW)) continue;
+bool forest = BiomeAt(x0 + x, z0 + z) == BIOME_FOREST;
+if (r > (forest ? 0.55f : 0.18f)) continue;   // forest is dense, plains sparse
+```
+
+The tree attempts went 4 → 6 per chunk at the same time, because plains needs a lower
+acceptance rate to look sparse and forest needs enough attempts to look dense. Two numbers,
+one loop.
+
+**Is this standard?** Yes in shape, no in scale. Real Minecraft uses a 3D climate noise and a
+per-biome registry with blended borders, temperature-driven snow lines and biome-specific
+features. Four biomes from two 2D fields is the smallest version that still reads as "the world
+has regions", and every piece of it — `ValueNoise`, the surface rule, the tree loop — already
+existed.
 
 **Caves:**
 
@@ -2455,6 +2545,65 @@ This one pins the bug it was written after: with `stun` removed, `UpdateMobs` ov
 hit velocity from the wish direction and the knockback never happens. The check was confirmed
 to fail by forcing the stun branch off.
 
+### 19.5 M4 checks: biomes
+
+The biome checks come in two layers, because the interesting failure modes are different.
+
+**The pure function first** — no world needed:
+
+```cpp
+for (int wx = 0; wx < 2000; wx += 7) {
+  int b = BiomeAt(wx, 0);
+  inRange = inRange && b >= 0 && b < 4;
+  allBiomes[b] = true;
+  worstStep = fmaxf(worstStep, fabsf(TerrainHeight(wx + 1, 0) - TerrainHeight(wx, 0)));
+}
+check(inRange, "biome id is always in range");
+check(allBiomes[BIOME_PLAINS] && allBiomes[BIOME_FOREST] &&
+      allBiomes[BIOME_DESERT] && allBiomes[BIOME_SNOW],
+      "all four biomes occur within 2000 blocks");
+check(worstStep < 2.5f, "terrain height is continuous across biome borders");
+check(BiomeAt(1234, -567) == BiomeAt(1234, -567), "biome is deterministic");
+```
+
+`worstStep` is the check that matters, and it is the one that would have shipped a bug. The
+obvious implementation — `range = (biome == DESERT) ? 9 : 18` — produces a 9-block cliff along
+every desert border. The test walks adjacent columns and asserts the height never jumps more than
+2.5 blocks. **Confirmed to bite:** swapping the amplitude to a per-biome constant makes it fail
+immediately.
+
+The determinism check looks tautological but is not: it pins the *property* that `BiomeAt` is
+pure. If someone later caches a biome in a global or seeds it from `GetRandomValue`, two chunks
+evaluating the same column start disagreeing, and the symptom would be a visible seam — which
+this catches at the source instead of in a screenshot.
+
+**Then the surface rule, against real generated chunks:**
+
+```cpp
+auto topBlockAt = [&](int wx) { /* load the chunk, scan down for the first non-air */ };
+auto [ty, tb] = topBlockAt(found[BIOME_DESERT]);
+check(tb == SAND, "desert surface is sand");
+check(GetBlockWorld(x, ty - 2, 0) == SAND, "desert fill is sand, not dirt");
+```
+
+The second one is the fill rule: one block of sand would satisfy a naive test while digging
+still reveals dirt. The columns are filtered to those **above the waterline**, because a low
+column in any biome is a beach and is sand by the beach rule — testing an arbitrary column would
+make the test fail for the right reason.
+
+**A test bug this uncovered.** The first version of this block called `LoadChunk` on whatever
+chunk a biome column landed in, then unloaded only some of them. With the `LoadChunk`
+already-loaded guard (below), two pointers to the same chunk were both unloaded and the
+self-test died with `free(): invalid pointer`. The fix was ownership, not logic: the test now
+unloads **every chunk still in the map exactly once** at the end, instead of holding pointers
+taken earlier.
+
+That crash also fixed a real latent bug: `LoadChunk(cx, cz)` used to unconditionally `new` a
+chunk and overwrite the map entry, so a second load of the same coordinate **leaked the first
+chunk and left every existing pointer to it dangling**. It now returns the live chunk if one is
+already loaded. Every game caller happened to check the map first, so it never fired in play —
+which is exactly the kind of bug that waits for the next caller.
+
 ---
 
 ## 20. main()
@@ -2785,6 +2934,7 @@ architecture is deliberately simplified in specific, documented places.**
 | One durability value for all tools | No material tiers | Per-material max damage. |
 | Recipes are exact 3×3 patterns, bounding-box normalized, horizontally mirrored | No shapeless recipes, no tags/ingredient alternatives | Ingredient tags (`any_plank`), recipe JSON. |
 | `MatchRecipe` is a linear scan over 5 recipes | O(recipes) whenever the crafting grid changes | Hash the normalized grid into a map. |
+| Four biomes from two 2D noise fields, hard borders | No blended transition band, no per-biome features | 3D climate noise + a biome registry with blended weights. |
 | Mobs are cubes, one type, no pathfinding | A mob stops at a 1-block step; no loot; timer spawning | `MobType` table, meshes, A*/flow-field pathing, drop tables, light-level spawning. |
 | Mob knockback is a velocity impulse + 0.35 s stun | No momentum transfer, no distance fall-off | Impulse scaled by the attacker's velocity and the mob's mass. |
 
@@ -2868,6 +3018,18 @@ Every tool has the same 64-point durability and every block costs one point. `po
 is deliberate — a per-material/per-block table is a 3-line change to `ToolMaxDamage` and
 `WearTool` once tiers (stone/iron) exist. Writing it before there is a second tier would be
 guessing at numbers.
+
+### Known ceiling — biome borders are hard lines
+
+A biome is decided per column from two noise fields, so the *terrain* blends (height is
+continuous) but the *surface block* does not: at the exact column where `TempAt` crosses 0.34
+there is grass on one side and sand on the other, with no transition band. Real Minecraft
+blends biome properties over a few chunks and has ~60 biomes with per-biome features, mobs and
+structures. Here there are four, and they differ only in surface block and tree density.
+
+Two consequences worth knowing: a snow biome next to a desert is a white block grid meeting a
+sand block grid, and there is no biome-specific *terrain shape* beyond the amplitude term —
+hills happen in every biome, deserts are just flatter.
 
 ### Known ceiling — mobs are cubes, and there is no pathfinding
 
