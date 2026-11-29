@@ -41,7 +41,8 @@ in this repo.
 
 A single-file Minecraft-like: an infinite procedural voxel world rendered in first person,
 with walking/jumping physics, block breaking and placing, a 36-slot inventory, timed mining
-with tools and durability, and a 3×3 crafting grid.
+with tools and durability, a 3×3 crafting grid, and a survival loop (health/hunger, fall
+damage, apples, death and respawn).
 
 The core idea of any voxel game:
 
@@ -348,12 +349,12 @@ Allocates a CPU-side image (`Image` = pixel data in RAM) of `TILES` slots × 16p
 The atlas holds two different kinds of tile, split by `BLOCK_TILES`:
 
 - **`0 .. BLOCK_TILES-1`** — block faces, each filled with a base colour plus speckle noise.
-- **`BLOCK_TILES .. TILES-1`** — item icons (pickaxe, axe, shovel), drawn clean with no
-  speckle, because a 16px glyph covered in noise is unreadable.
+- **`BLOCK_TILES .. TILES-1`** — item icons (pickaxe, axe, shovel, apple, stick), drawn clean
+  with no speckle, because a 16px glyph covered in noise is unreadable.
 
-`TILES` went from 9 to 12 for the tool icons. The two constants are kept separate so the
-speckle loop iterates only over the block range — one number controls both the texture width
-and the loop, so they cannot disagree.
+`TILES` went 9 → 12 for the tool icons and 12 → 14 for the apple and the stick. The two
+constants are kept separate so the speckle loop iterates only over the block range — one number
+controls both the texture width and the loop, so they cannot disagree.
 
 `ImageDrawRectangle`, `ImageDrawPixel` fill in each tile's base colour, then add 60 darker
 speckles per tile so the texture is not a flat colour (flat colours look like untextured
@@ -1357,9 +1358,8 @@ Four rules, in the order they matter:
 
 1. **Hunger always drains**, at a base rate plus a per-unit-of-distance term. Standing still is
    cheap but not free — otherwise hunger would never move in a game where the player idles.
-2. **Starving at 0 hunger costs health.** Health is the reserve that runs out; there is no
-   separate "you lose" state, which is why 0 HP is currently a no-op (death/respawn is a later
-   M3 item).
+2. **Starving at 0 hunger costs health.** Health is the reserve that runs out; reaching 0 is
+   now terminal — see "death has no consequence yet" in §22 for how `Die()` is wired.
 3. **Regen needs a nearly full belly** (`hunger >= 18` of 20) and charges hunger for the HP it
    restores. Without the gate, healing would be free and hunger meaningless; without the cost,
    a player could stand at 18 hunger forever and never need food.
@@ -1420,8 +1420,10 @@ any new high while airborne. Consequences fall out of that one rule rather than 
 - landing on a ledge partway down a cliff charges only to that ledge, which is what MC does;
 - walking off a cliff starts the peak at the cliff top.
 
-`fallPeakY` is reset on the fly toggle and on the void respawn. Both are teleports; without the
-reset, the next landing would be charged for the distance the teleport crossed.
+`fallPeakY` is reset on the fly toggle and inside `RespawnPlayer()`, which is used by the void
+reset, the death respawn and startup. All three are teleports; without the reset, the next
+landing would be charged for the distance the teleport crossed — and before `RespawnPlayer()`
+existed, the void reset teleported to `y = 60` and *did* charge for the drop.
 
 **`Hurt` is the single choke point for taking damage.** Every source — and every source M3 adds
 later — calls this one function, which owns:
@@ -1629,6 +1631,7 @@ enum Item : unsigned char {
   ITEM_PICKAXE,
   ITEM_AXE,
   ITEM_SHOVEL,
+  ITEM_APPLE,     // 20 — the only food (M3 step 3)
 };
 ```
 
@@ -1799,6 +1802,10 @@ the player's AABB does not overlap it. Placement consumes from the **selected sl
 specifically**, not from the first matching stack anywhere in the inventory — otherwise the
 hotbar count would not visibly tick down and the player would have no idea what was happening.
 
+RMB is shared with eating, and the two cannot collide: `EatFood` returns false unless the held
+item is food, and food is not a block item, so the same click either eats or places, never both.
+Eating is checked first because it needs no ray target — you can eat while staring at the sky.
+
 ### 18.8 Inventory screen (`E`)
 
 9 columns: three main rows on top, then a 14 px gap, then the hotbar row. LMB takes, places,
@@ -1848,6 +1855,13 @@ it, because the bounding box is 3×3 and the recipe's is 1×1).
 That also gives free rejection of near-misses: a 2-wide plank pair cannot satisfy the 3-wide
 pickaxe head, even though it contains the right item types.
 
+**Mirroring.** After a direct comparison, `MatchRecipe` compares the pattern against the
+player grid flipped horizontally (`p[y * CRAFT_W + (gw - 1 - x)]`), so the axe can be built
+left- or right-handed, as in Minecraft. Only the X axis is mirrored: a vertically flipped tool
+is a different item, not a handed variant, so a vertical flip must not match. Both comparisons
+run to completion instead of exiting early, so a shape that is *both* symmetric and a mirror
+is still accepted once.
+
 **Consumption happens when you take the result, not when you place ingredients**, matching
 Minecraft. `TakeCraftResult` puts the output onto the cursor stack, then `ConsumeGrid` removes
 one item from each non-empty cell:
@@ -1884,12 +1898,13 @@ briefly on change (`hotbarAlpha`) and dims when idle.
 
 Slot icons come from `ItemTile()`, which maps an item id to an atlas tile index, or `-1` when
 there is no icon. Block icons pick the face that reads best as a thumbnail (grass shows
-`grass_top`, wood shows bark). Tools use the three procedurally drawn tool tiles
-(`TILE_PICKAXE`, `TILE_AXE`, `TILE_SHOVEL`), generated into the atlas at startup alongside the
-blocks — no PNG assets to ship or lose.
+`grass_top`, wood shows bark). Tools, the apple and the stick use procedurally drawn tiles
+(`TILE_PICKAXE`, `TILE_AXE`, `TILE_SHOVEL`, `TILE_APPLE`, `TILE_STICK`), generated into the atlas
+at startup alongside the blocks — no PNG assets to ship or lose. Every current item has an icon.
 
 `DrawSlot` still has a text fallback for items without an icon; it shrinks the font until the
-name fits rather than letting it overflow the slot.
+name fits rather than letting it overflow the slot. Nothing reaches it today, which is the point:
+a new item that forgets an icon degrades to readable text instead of a blank slot.
 
 ---
 
@@ -2199,6 +2214,59 @@ unit-tested — it reads input and needs a world. It was verified once with a te
 ran `UpdatePlayer` 400 times from `y = 70` with no input and logged health: **20 → 0** for a
 48-block drop, and **20 → 11.1** from `y = 34` (12 blocks, 9 damage). The second number is why
 `FallDistance` replaced the per-frame sum, which reported 10.7 for the same drop.
+
+### 19.3 M3 checks: eating and death
+
+```cpp
+ItemStack a{ITEM_APPLE, 2, 0};
+float hg = 10.0f;
+check(EatFood(a, hg) && hg == 14.0f && a.count == 1, "apple restores hunger and is consumed");
+check(EatFood(a, hg) && hg == 18.0f && a.count == 0 && a.item == ITEM_NONE, "last apple clears the stack");
+```
+
+Both halves: the value added *and* the stack decremented, then the empty-stack reset. A version
+that forgot `s = ItemStack{}` would leave `count == 0, item == APPLE`, which every consumer
+except `DrawSlot` would read as "a slot holding one apple".
+
+```cpp
+ItemStack full{ITEM_APPLE, 3, 0};
+float hgFull = MAX_STAT;
+check(!EatFood(full, hgFull) && full.count == 3, "no eating at full hunger");
+ItemStack cap{ITEM_APPLE, 1, 0};
+float hgCap = 19.0f;
+check(EatFood(cap, hgCap) && hgCap == MAX_STAT, "hunger clamps at 20, not 23");
+```
+
+The refusal path is a *refund* check: the item must survive a refused eat. And eating at 19
+hunger must give 20, not `19 + 4` — the clamp is the thing that would silently raise the
+effective bar length.
+
+```cpp
+inv[0] = ItemStack{STONE, 5, 0};
+craftGrid[4] = ItemStack{WOOD, 2, 0};
+cursorStack = ItemStack{ITEM_APPLE, 1, 0};
+Die();
+check(drops.size() == 3, "death drops every stack, none silently lost");
+int dropped = 0;
+for (const Drop &d : drops) dropped += d.count;
+check(dropped == 8, "dropped counts add up (5 stone + 2 wood + 1 apple)");
+```
+
+Counting the *items* as well as the stacks is the point. Three stacks could still total 4 items
+if `SpawnDrop` truncated a count, and the player would lose the difference silently — the exact
+failure the "never destroy items" rule exists to prevent. The three sources (inventory, crafting
+grid, cursor) are all populated because each is a separate loop in `DropAllItems`, and a loop
+left out is invisible until someone dies holding a stack.
+
+```cpp
+player.hunger = 3.0f;
+Respawn();
+check(!dead && player.health == MAX_STAT && player.hunger == MAX_STAT, "respawn restores both stats");
+check(fabsf(fallPeakY - player.pos.y) < 1e-4f, "respawn clears the fall peak (no teleport damage)");
+```
+
+The second one pins the bug that the refactor fixed: `fallPeakY` must be re-pinned to the
+respawn Y, or the next landing charges for a drop the player never made.
 
 ---
 
@@ -2517,7 +2585,7 @@ architecture is deliberately simplified in specific, documented places.**
 | Block ids reused as item ids, no `Item` enum | Items and blocks share one id space; `IsBlockItem` needed at each boundary | A separate item table with block→item mapping. |
 | Tool bonus is 4× or nothing | No per-tool/per-block speed matrix | A `[tool][block]` multiplier table like Minecraft's. |
 | One durability value for all tools | No material tiers | Per-material max damage. |
-| Recipes are exact 3×3 patterns, bounding-box normalized | No mirrored variants, no shapeless recipes, no tags/ingredient alternatives | Mirror matching, ingredient tags (`any_plank`), recipe JSON. |
+| Recipes are exact 3×3 patterns, bounding-box normalized, horizontally mirrored | No shapeless recipes, no tags/ingredient alternatives | Ingredient tags (`any_plank`), recipe JSON. |
 | `MatchRecipe` is a linear scan over 5 recipes | O(recipes) whenever the crafting grid changes | Hash the normalized grid into a map. |
 
 ### The honest summary
@@ -2607,12 +2675,26 @@ guessing at numbers.
 rebuilt in memory each launch; the starter stack is re-granted at startup. A full player save
 should land with M3 (health/hunger) so it is written once, not twice.
 
-### Known ceiling — death has no consequence yet
+### Known ceiling — death now has a consequence (fixed)
 
-`health` and `hunger` tick and draw, and fall damage now reduces health, but reaching 0 HP still
-does nothing: you stand up at 0 health and regen as soon as you eat. That is the next plan item
-(`Death + respawn`) — the world-spawn teleport and the inventory drop already exist as pieces
-(the void reset and the drop entities), so it is assembly rather than new systems.
+Reaching 0 HP calls `Die()` from the single `health <= 0` check that follows the survival tick —
+not from inside `Hurt`, because starvation is a DoT that bypasses `Hurt` and would otherwise never
+kill you. `Die()` drops the inventory, crafting grid and cursor stack at the death spot, freezes
+the sim and shows a death screen; `Respawn()` restores both stats and calls `RespawnPlayer()`.
+
+That refactor fixed a real bug: the old void reset teleported to `{8, 60, 8}` and then pinned
+`fallPeakY` to the *high* position, so falling into the void charged fall damage for the
+teleport itself. `RespawnPlayer()` scans the surface first and zeroes the peak.
+
+Remaining ceiling: no death *message* (the last damage source is not tracked) and no respawn
+animation. Both want a `deathCause` string, worth adding once mobs exist.
+
+### Known ceiling — one food item, one food source
+
+`ITEM_APPLE` (id 20) is the only food: 4 hunger, refuses at full hunger, RMB while holding it.
+It drops from leaves at 1 in 8 — MC's real leaf-apple chance is 0.5%, which is unreachable in a
+world with no oak forests. There is no saturation, no eating time and no eating animation; the
+right-click is instant. A `FOOD[]` table is the right shape when a second food exists.
 
 The regen delay promised alongside this step **did ship**: `Hurt` sets `regenHold` for 1.5 s and
 `TickSurvival` honours it as a parameter. It became observable the moment a fall could hurt you.
