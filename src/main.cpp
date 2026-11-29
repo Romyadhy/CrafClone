@@ -23,7 +23,7 @@ const int SEA_LEVEL = 24;
 constexpr int CHUNK_VOL = CX * CZ * CY;
 
 enum Block : unsigned char {
-  AIR = 0, GRASS, DIRT, STONE, SAND, WOOD, LEAVES, PLANK, BLOCK_COUNT
+  AIR = 0, GRASS, DIRT, STONE, SAND, WOOD, LEAVES, PLANK, SNOW, BLOCK_COUNT
 };
 
 static inline int Idx(int x, int y, int z) { return x + CX * (z + CZ * y); }
@@ -70,6 +70,28 @@ static float CaveNoise(float x, float y, float z) {
   return Lerp(Lerp(x00, x10, ty), Lerp(x01, x11, ty), tz);
 }
 
+// ---------- biomes ----------
+// A biome is a pure function of the world column: two smooth noise fields in, an id out. No
+// stored state, so it is continuous across chunk borders for free (same input, same answer) and
+// an old save gets the new biomes without a migration.
+// ponytail: two fields and three thresholds, not a biome registry. A table is worth it when a
+// biome needs more than a surface block and a tree chance.
+enum Biome : unsigned char { BIOME_PLAINS = 0, BIOME_FOREST, BIOME_DESERT, BIOME_SNOW };
+
+static float TempAt(int wx, int wz) {
+  return ValueNoise(wx * (1.0f / 200.0f) + 37.0f, wz * (1.0f / 200.0f) + 71.0f);
+}
+static float WetAt(int wx, int wz) {
+  return ValueNoise(wx * (1.0f / 140.0f) - 53.0f, wz * (1.0f / 140.0f) + 19.0f);
+}
+
+static int BiomeAt(int wx, int wz) {
+  float t = TempAt(wx, wz), w = WetAt(wx, wz);
+  if (t < 0.34f) return BIOME_DESERT;
+  if (t > 0.68f) return BIOME_SNOW;
+  return w > 0.52f ? BIOME_FOREST : BIOME_PLAINS;
+}
+
 static float TerrainHeight(int wx, int wz) {
   float h = 0, amp = 1, freq = 1.0f / 64.0f, sum = 0;
   for (int o = 0; o < 4; o++) {
@@ -78,14 +100,20 @@ static float TerrainHeight(int wx, int wz) {
     amp *= 0.5f;
     freq *= 2;
   }
-  return SEA_LEVEL + (h / sum) * 18.0f - 6.0f;
+  // Terrain amplitude follows temperature *continuously*, so a desert edge is a gentle slope
+  // instead of a cliff. Switching amplitude per biome id would put a 9-block wall on the border.
+  float t = TempAt(wx, wz);
+  float range = 18.0f + (t - 0.5f) * 18.0f;   // hot -> 9 (flat desert), cold -> 27 (hills)
+  return SEA_LEVEL + (h / sum) * range - 6.0f;
 }
 
 // ---------- atlas ----------
 // tiles: 0 grass_top 1 grass_side 2 dirt 3 stone 4 sand 5 wood_side 6 wood_top 7 leaves 8 plank
-//        9 pickaxe 10 axe 11 shovel 12 apple 13 stick (item icons only, never sampled by geometry)
-const int TILE = 16, BLOCK_TILES = 9, TILES = 14;
+//        9 pickaxe 10 axe 11 shovel 12 apple 13 stick 14 snow  (snow is also a block face;
+//        the rest are item icons only and are never sampled by geometry)
+const int TILE = 16, BLOCK_TILES = 9, TILES = 15;
 const int TILE_PICKAXE = 9, TILE_AXE = 10, TILE_SHOVEL = 11, TILE_APPLE = 12, TILE_STICK = 13;
+const int TILE_SNOW = 14;
 
 // tile base colours, shared by the atlas and the break particles
 static const Color ATLAS_BASE[TILES] = {
@@ -93,7 +121,7 @@ static const Color ATLAS_BASE[TILES] = {
     {128, 128, 128, 255}, {219, 207, 163, 255}, {104, 78, 47, 255},
     {160, 130, 90, 255},  {60, 120, 45, 255},   {170, 133, 85, 255},
     {150, 150, 155, 255}, {150, 150, 155, 255}, {150, 150, 155, 255},
-    {200, 40, 40, 255},   {150, 115, 70, 255}};
+    {200, 40, 40, 255},   {150, 115, 70, 255},  {238, 242, 246, 255}};
 
 static const Color HANDLE_COL = {120, 84, 50, 255};
 static const Color OUTLINE_COL = {45, 45, 50, 255};
@@ -132,7 +160,9 @@ static Texture2D MakeAtlas() {
   Image img = GenImageColor(TILE * TILES, TILE, WHITE);
   for (int i = 0; i < TILES; i++)
     ImageDrawRectangle(&img, i * TILE, 0, TILE, TILE, ATLAS_BASE[i]);
-  for (int i = 0; i < BLOCK_TILES; i++)   // speckle so tiles aren't flat; tools stay clean
+  // speckle so block tiles aren't flat. Item icons (pickaxe..stick) stay clean: a speckled icon
+  // reads as a dirty smudge. Snow is the last block tile, so it needs its own entry.
+  auto speckle = [&](int i) {
     for (int k = 0; k < 60; k++) {
       int px = i * TILE + (int)(Hash2(i * 77 + k, k * 13) * TILE);
       int py = (int)(Hash2(k * 29, i * 31 + k) * TILE);
@@ -142,6 +172,9 @@ static Texture2D MakeAtlas() {
       c.b = (unsigned char)(c.b * 0.85f);
       ImageDrawPixel(&img, px, py, c);
     }
+  };
+  for (int i = 0; i < BLOCK_TILES; i++) speckle(i);
+  speckle(TILE_SNOW);   // snow is the only block tile past the item icons
   ImageDrawRectangle(&img, 1 * TILE, 0, TILE, 5, ATLAS_BASE[0]);   // grass_side green strip
   ImageDrawRectangle(&img, 5 * TILE + 5, 0, 6, TILE, ATLAS_BASE[6]);   // wood_side bark highlight
   DrawToolTile(img, TILE_PICKAXE, TILE_PICKAXE);
@@ -174,6 +207,7 @@ static int TileFor(unsigned char b, int face) {
     case WOOD: return (face == 2 || face == 3) ? 6 : 5;
     case LEAVES: return 7;
     case PLANK: return 8;
+    case SNOW: return TILE_SNOW;
   }
   return 3;
 }
@@ -461,9 +495,16 @@ static void GenChunkBlocks(Chunk *c) {
       if (h > CY - 2) h = CY - 2;
       height[x][z] = h;
       bool beach = h <= SEA_LEVEL + 1;
+      int biome = BiomeAt(wx, wz);
+      // surface block: beach sand wins at the waterline, then the biome decides. Snow sits on
+      // dirt; a desert is sand all the way down a few blocks so digging does not reveal grass.
+      unsigned char top = beach ? SAND
+                        : biome == BIOME_DESERT ? SAND
+                        : biome == BIOME_SNOW ? SNOW
+                        : GRASS;
+      unsigned char fill = (biome == BIOME_DESERT) ? SAND : DIRT;
       for (int y = 0; y <= h; y++) {
-        unsigned char b = (y == h) ? (beach ? SAND : GRASS)
-                                   : (y >= h - 4 ? DIRT : STONE);
+        unsigned char b = (y == h) ? top : (y >= h - 4 ? fill : STONE);
         c->blocks[Idx(x, y, z)] = b;
       }
       // caves: carve air pockets underground (world coords -> continuous across chunks)
@@ -473,14 +514,19 @@ static void GenChunkBlocks(Chunk *c) {
       c->blocks[Idx(x, 0, z)] = STONE;   // bedrock floor
     }
 
-  // trees: deterministic per chunk, kept 2 blocks inside the border so canopies stay in-chunk
-  for (int t = 0; t < 4; t++) {
+  // trees: deterministic per chunk, kept 2 blocks inside the border so canopies stay in-chunk.
+  // The grass/snow check below is what keeps deserts bare — it needs no biome branch.
+  for (int t = 0; t < 6; t++) {
     float r = Hash2(c->cx * 7919 + t, c->cz * 104729 + t * 31);
-    if (r > 0.35f) continue;
     int x = 2 + (int)(Hash2(c->cx * 31 + t * 7, c->cz * 17 + t) * (CX - 4));
     int z = 2 + (int)(Hash2(c->cx * 53 + t, c->cz * 71 + t * 13) * (CZ - 4));
     int h = height[x][z];
-    if (h <= SEA_LEVEL + 1 || c->blocks[Idx(x, h, z)] != GRASS) continue;
+    unsigned char ground = c->blocks[Idx(x, h, z)];
+    // grass or snow: this one line keeps deserts bare without a biome branch
+    if (h <= SEA_LEVEL + 1 || (ground != GRASS && ground != SNOW)) continue;
+    // forest is dense, plains sparse; one noise read, no per-tree biome table
+    bool forest = BiomeAt(x0 + x, z0 + z) == BIOME_FOREST;
+    if (r > (forest ? 0.55f : 0.18f)) continue;
     int trunk = 4 + (int)(Hash2(c->cx + t, c->cz - t) * 3);
     for (int y = h + 1; y <= h + trunk && y < CY; y++) c->blocks[Idx(x, y, z)] = WOOD;
     int top = h + trunk;
@@ -498,6 +544,10 @@ static void GenChunkBlocks(Chunk *c) {
 }
 
 static Chunk *LoadChunk(int cx, int cz) {
+  // already loaded: hand back the live chunk. Without this, a second call would replace the
+  // map entry, leaking the first chunk and leaving every existing pointer dangling.
+  auto it = chunks.find(ChunkKey(cx, cz));
+  if (it != chunks.end()) return it->second;
   Chunk *c = new Chunk();
   c->cx = cx;
   c->cz = cz;
@@ -1067,6 +1117,7 @@ static int ItemTile(unsigned char it) {
     case WOOD: return 5;     // bark side
     case LEAVES: return 7;
     case PLANK: return 8;
+    case SNOW: return TILE_SNOW;
     case ITEM_PICKAXE: return TILE_PICKAXE;
     case ITEM_AXE: return TILE_AXE;
     case ITEM_SHOVEL: return TILE_SHOVEL;
@@ -1109,7 +1160,7 @@ static bool EatFood(ItemStack &s, float &hunger) {
 // fill the inventory with a full stack of every block, the old creative hotbar behaviour
 static void GiveStarterItems() {
   for (int i = 0; i < INV_SLOTS; i++) inv[i] = ItemStack{};
-  const unsigned char start[] = {GRASS, DIRT, STONE, SAND, WOOD, LEAVES, PLANK, ITEM_APPLE};
+  const unsigned char start[] = {GRASS, DIRT, STONE, SAND, WOOD, LEAVES, PLANK, SNOW, ITEM_APPLE};
   for (int i = 0; i < (int)(sizeof(start) / sizeof(start[0])); i++) {
     inv[i].item = start[i];
     inv[i].count = MAX_STACK;
@@ -1253,6 +1304,7 @@ static void ConsumeGrid(ItemStack grid[CRAFT_SLOTS]) {
 static float Hardness(unsigned char b) {
   switch (b) {
     case GRASS: case DIRT: case SAND: return 0.55f;
+    case SNOW: return 0.35f;
     case LEAVES: return 0.25f;
     case WOOD: case PLANK: return 1.6f;
     case STONE: return 3.0f;
@@ -1265,7 +1317,7 @@ static int ClassOfBlock(unsigned char b) {
   switch (b) {
     case STONE: return TOOL_PICK;
     case WOOD: case PLANK: return TOOL_AXE;
-    case GRASS: case DIRT: case SAND: return TOOL_SHOVEL;
+    case GRASS: case DIRT: case SAND: case SNOW: return TOOL_SHOVEL;
   }
   return TOOL_NONE;
 }
@@ -1996,6 +2048,70 @@ static int SelfTest() {
   for (int y = 0; y < CY; y++) if (SolidAt(0, y, 0)) solid = true;
   check(solid, "loaded terrain has blocks");
 
+  // biomes: a pure function of the column, so it must be continuous (no chunk-border cliff)
+  // and it must actually produce more than one biome somewhere in a reasonable walk.
+  {
+    bool allBiomes[4] = {false, false, false, false};
+    bool inRange = true;
+    float worstStep = 0;
+    for (int wx = 0; wx < 2000; wx += 7) {
+      int b = BiomeAt(wx, 0);
+      inRange = inRange && b >= 0 && b < 4;
+      allBiomes[b] = true;
+      float h0 = TerrainHeight(wx, 0), h1 = TerrainHeight(wx + 1, 0);
+      worstStep = fmaxf(worstStep, fabsf(h1 - h0));
+    }
+    check(inRange, "biome id is always in range");
+    check(allBiomes[BIOME_PLAINS] && allBiomes[BIOME_FOREST] && allBiomes[BIOME_DESERT] &&
+          allBiomes[BIOME_SNOW], "all four biomes occur within 2000 blocks");
+    // amplitude follows temperature continuously: one block of x must never step a cliff.
+    // The terrain noise itself moves at most ~1 block per column, so 2.5 is generous.
+    check(worstStep < 2.5f, "terrain height is continuous across biome borders");
+    // and the same column always answers the same thing, or chunks would disagree at borders
+    check(BiomeAt(1234, -567) == BiomeAt(1234, -567), "biome is deterministic");
+  }
+
+  // the biome decides the surface block, not just the id. Only columns above the waterline
+  // count: a low column in any biome is a beach and is sand by the beach rule, correctly.
+  {
+    int found[4] = {-1, -1, -1, -1};
+    for (int wx = 0; wx < 20000; wx += 3) {
+      int b = BiomeAt(wx, 0);
+      if (found[b] >= 0) continue;
+      if (TerrainHeight(wx, 0) > SEA_LEVEL + 2) found[b] = wx;
+      if (found[0] >= 0 && found[1] >= 0 && found[2] >= 0 && found[3] >= 0) break;
+    }
+    for (int b = 0; b < 4; b++) check(found[b] >= 0, "every biome has a dry column to test");
+
+    auto topBlockAt = [&](int wx) {
+      LoadChunk(FloorDiv(wx, CX), 0);
+      for (int y = CY - 1; y >= 1; y--) {
+        unsigned char blk = GetBlockWorld(wx, y, 0);
+        if (blk != AIR) return std::pair<int, unsigned char>{y, blk};
+      }
+      return std::pair<int, unsigned char>{-1, AIR};
+    };
+    if (found[BIOME_DESERT] >= 0) {
+      int x = found[BIOME_DESERT];
+      auto [ty, tb] = topBlockAt(x);
+      check(ty > 0 && tb == SAND, "desert surface is sand");
+      check(ty > 2 && GetBlockWorld(x, ty - 2, 0) == SAND, "desert fill is sand, not dirt");
+    }
+    if (found[BIOME_SNOW] >= 0) {
+      auto [ty, tb] = topBlockAt(found[BIOME_SNOW]);
+      check(ty > 0 && tb == SNOW, "snow biome surface is snow");
+    }
+    if (found[BIOME_PLAINS] >= 0) {
+      auto [ty, tb] = topBlockAt(found[BIOME_PLAINS]);
+      check(ty > 0 && tb == GRASS, "plains surface is grass");
+    }
+    if (found[BIOME_FOREST] >= 0) {
+      auto [ty, tb] = topBlockAt(found[BIOME_FOREST]);
+      check(ty > 0 && (tb == GRASS || tb == WOOD || tb == LEAVES),
+            "forest surface is grass or a tree");
+    }
+  }
+
   // place a known block in the air, ray down, expect to hit its top face
   SetBlockWorld(2, 60, 2, STONE);
   RayHit h2 = RaycastVoxel(Vector3{2.5f, 65.5f, 2.5f}, Vector3{0, -1, 0}, 20.0f);
@@ -2195,10 +2311,11 @@ static int SelfTest() {
         SetBlockWorld(x, 41, z, AIR, false);
         SetBlockWorld(x, 39, z, AIR, false);
       }
+    // UnloadChunk does not touch the map (its caller does), so erase explicitly — otherwise
+    // the map keeps a dangling pointer and the mob tests below would read freed memory.
     UnloadChunk(pc);
-    chunks.clear();
+    chunks.erase(ChunkKey(0, 0));
   }
-
   // mobs: contact damage routes through Hurt, and a mob dies at 0 health
   {
     bool wasCreative = cfg.creative;
@@ -2332,8 +2449,10 @@ static int SelfTest() {
   check(GetBlockWorld(15, 60, 2) == AIR, "chunk 0 border not aliased");
 
   dirty.clear();
-  UnloadChunk(c2);
-  UnloadChunk(c);
+  // unload every chunk exactly once: an earlier block may already have released `c`, so
+  // holding stale pointers here is how a double free happens.
+  (void)c2;
+  for (auto &kv : chunks) UnloadChunk(kv.second);
   chunks.clear();
   TraceLog(LOG_INFO, "SelfTest %s", fail ? "FAILED" : "OK");
   return fail;
