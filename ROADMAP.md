@@ -11,14 +11,15 @@ walk/jump/fly, break/place, save/load, fullscreen. M1 (feel) is complete: day/ni
 procedural audio, break particles, held item, pause menu + persisted settings.
 **M2 is complete**: inventory + UI, mining time, item drops, placement consumption, creative
 toggle, tool classes with a 4× speed bonus and a stone/pickaxe gate, tool durability, and a
-3×3 crafting grid with planks/sticks/pickaxe/axe/shovel. See `checklist.md`. Verified by
-`CrafClone.exe -selftest` and `-bench`.
+3×3 crafting grid with planks/sticks/pickaxe/axe/shovel. **M3 is half done**: health/hunger,
+fall damage with i-frames, apples from leaves + eating, death screen and respawn.
+See `checklist.md`. Verified by `CrafClone.exe -selftest` and `-bench`.
 
 ## How to use this file
 
 - Milestones are ordered by **dependency and value**, not by size.
 - Each milestone ends in a state you can play. Do not start the next one mid-milestone.
-- **M1 and M2 are done. M3 (survival) is next**; everything below it is a menu, not a to-do list.
+- **M1 and M2 are done. M3 (survival) is in progress**; everything below it is a menu, not a to-do list.
 - Every item is `[ ]` until it runs.
 
 ---
@@ -109,11 +110,11 @@ Split into two shippable passes so each ends in a playable state. **Both are don
 needs the pickaxe. — **all three hold.**
 
 **Shipped deviations in pass 2:**
-- Recipes are **shaped only** and exact — no shapeless form, no mirroring, no ingredient tags
-  (`any_plank`). With 5 recipes a linear scan + bounding box is the correct amount of machinery;
-  the ingredient-tag abstraction is worth writing when there are ~50 recipes.
-- The axe is left-handed only; a right-handed player pattern won't match. Mirroring is a
-  `BoundingCells` variant, deferred.
+- Recipes are **shaped only** and exact — no shapeless form, no ingredient tags (`any_plank`).
+  With 5 recipes a linear scan + bounding box is the correct amount of machinery; the
+  ingredient-tag abstraction is worth writing when there are ~50 recipes.
+- The axe can be built **either hand**: `MatchRecipe` also compares the horizontal mirror.
+  Vertical flips are rejected on purpose — a vertically flipped tool is a different item.
 - **Torch** from the original recipe list was dropped: it needs a light emitter, which is M4's
   light engine, so shipping the recipe now would produce a block that does nothing.
 - The tool gate is binary (stone: pickaxe or nothing) rather than a per-tier requirement table.
@@ -145,10 +146,20 @@ Goal: a reason to play. Depends on M2 (health damage comes from mobs, hunger fro
       drift or over-count. All hits route through one `Hurt(amount)` that owns the 0.5 s i-frame
       window and a 1.5 s regen hold; a new source in M3 can't forget either. Red edge gradients for
       feedback. **Drowning is deferred to M4** — it needs a water block to test against.
-- [ ] **Eating** — right-click a food item to consume it, refilling hunger.
-- [ ] **Death + respawn** — at 0 health: drop inventory, show a death screen, respawn at the
+- [x] **Eating** — right-click a food item to consume it, refilling hunger.
+      *Shipped as:* `ITEM_APPLE` + `EatFood(stack, hunger)` — 4 hunger per apple, refuses at
+      full hunger, one item consumed. Apples drop from leaves 1 in 8 (MC's 0.5% is unfun with
+      no oak forests). RMB eats when the held item is food, so it can never collide with
+      placing. Creative starter kit includes apples so the mechanic is testable.
+- [x] **Death + respawn** — at 0 health: drop inventory, show a death screen, respawn at the
       world spawn with full health. Reuse the void-reset logic.
-- [ ] **Mob base** — `struct Entity { pos, vel, yaw, type, health }` in a vector; reuse the
+      *Shipped as:* `Die()` called from the single `player.health <= 0` check after the
+      survival tick, so starvation (which bypasses `Hurt`) routes there too. Drops the
+      inventory, crafting grid **and** cursor stack where you fell (same never-destroy-items
+      rule as `CloseInventory`), freezes the sim, shows a death screen (Respawn button / Enter
+      / gamepad A). `Respawn()` calls `RespawnPlayer()` — now also used by the void reset, which
+      previously teleported you to y=60 and charged fall damage for the drop. Item pickup is
+      suppressed while dead, or the death drop would be vacuumed back up.- [ ] **Mob base** — `struct Entity { pos, vel, yaw, type, health }` in a vector; reuse the
       player's per-axis collision so mobs do not fall through the world.
 - [ ] **Passive mobs** — random-walk AI: pick a direction, walk, pause, repeat. Despawn far away.
 - [ ] **Hostile mobs** — chase when the player is within range, attack on contact, take
@@ -157,6 +168,8 @@ Goal: a reason to play. Depends on M2 (health damage comes from mobs, hunger fro
       from the player, and burn/despawn in daylight.
 
 **M3 done when:** you can be chased, take damage, kill a mob, and die and respawn.
+**Status: half done.** You can starve, take fall damage, eat apples, die and respawn. Mobs
+(base, passive, hostile) and spawning remain; spawning needs M4's light levels.
 
 ---
 
