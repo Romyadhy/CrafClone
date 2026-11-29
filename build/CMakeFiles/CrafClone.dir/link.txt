@@ -1,1 +1,0 @@
-/usr/bin/c++ -Wl,--dependency-file=CMakeFiles/CrafClone.dir/link.d CMakeFiles/CrafClone.dir/src/main.cpp.o -o bin/CrafClone  /usr/lib/libraylib.so.6.2.0 -lm

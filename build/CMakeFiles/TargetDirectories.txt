@@ -1,3 +1,0 @@
-/home/romy/Documents/project/CrafClone/build/CMakeFiles/CrafClone.dir
-/home/romy/Documents/project/CrafClone/build/CMakeFiles/edit_cache.dir
-/home/romy/Documents/project/CrafClone/build/CMakeFiles/rebuild_cache.dir

@@ -746,16 +746,47 @@ static bool Hurt(float amount) {
 
 static bool SolidAt(int x, int y, int z) { return GetBlockWorld(x, y, z) != AIR; }
 
-static bool CollidesAt(Vector3 p) {
+// Box-vs-voxel test for any AABB: the player is 0.6 x 1.8, mobs are smaller. One function,
+// so a mob can never fall through the world because its own copy of the maths drifted.
+static bool BoxCollides(Vector3 p, float halfW, float height) {
   const float e = 0.001f;
-  int x0 = (int)floorf(p.x - PW), x1 = (int)floorf(p.x + PW - e);
-  int y0 = (int)floorf(p.y), y1 = (int)floorf(p.y + PH - e);
-  int z0 = (int)floorf(p.z - PW), z1 = (int)floorf(p.z + PW - e);
+  int x0 = (int)floorf(p.x - halfW), x1 = (int)floorf(p.x + halfW - e);
+  int y0 = (int)floorf(p.y), y1 = (int)floorf(p.y + height - e);
+  int z0 = (int)floorf(p.z - halfW), z1 = (int)floorf(p.z + halfW - e);
   for (int x = x0; x <= x1; x++)
     for (int y = y0; y <= y1; y++)
       for (int z = z0; z <= z1; z++)
         if (SolidAt(x, y, z)) return true;
   return false;
+}
+
+static bool CollidesAt(Vector3 p) { return BoxCollides(p, PW, PH); }
+
+// Per-axis move + resolve (X, Z, then Y so grounded is detected last). Shared by the player
+// and every mob: the axis order is what makes sliding along a wall work, and a second copy of
+// this loop is how mobs end up sticking to corners the player slides past.
+// Returns horizontal distance actually moved.
+static float MoveBox(Vector3 &pos, Vector3 &vel, float halfW, float height, float dt,
+                     bool &onGround) {
+  Vector3 start = pos;
+  for (int axis = 0; axis < 3; axis++) {
+    float d = axis == 0 ? vel.x * dt : axis == 1 ? vel.z * dt : vel.y * dt;
+    if (d == 0) continue;
+    Vector3 old = pos;
+    if (axis == 0) pos.x += d;
+    else if (axis == 1) pos.z += d;
+    else pos.y += d;
+    if (BoxCollides(pos, halfW, height)) {
+      pos = old;
+      if (axis == 0) vel.x = 0;
+      else if (axis == 1) vel.z = 0;
+      else {
+        if (d < 0) onGround = true;
+        vel.y = 0;
+      }
+    }
+  }
+  return sqrtf((pos.x - start.x) * (pos.x - start.x) + (pos.z - start.z) * (pos.z - start.z));
 }
 
 static bool AABBOverlapsBlock(Vector3 p, int bx, int by, int bz) {
@@ -831,28 +862,7 @@ static float UpdatePlayer(float dt) {
   }
 
   // per-axis move + resolve (X, Z, then Y so grounded is detected last)
-  Vector3 startPos = player.pos;
-  for (int axis = 0; axis < 3; axis++) {
-    float d = axis == 0 ? player.vel.x * dt
-                        : axis == 1 ? player.vel.z * dt
-                                    : player.vel.y * dt;
-    if (d == 0) continue;
-    Vector3 old = player.pos;
-    if (axis == 0) player.pos.x += d;
-    else if (axis == 1) player.pos.z += d;
-    else player.pos.y += d;
-    if (CollidesAt(player.pos)) {
-      player.pos = old;
-      if (axis == 0) player.vel.x = 0;
-      else if (axis == 1) player.vel.z = 0;
-      else {
-        if (d < 0) player.onGround = true;
-        player.vel.y = 0;
-      }
-    }
-  }
-  float moved = sqrtf((player.pos.x - startPos.x) * (player.pos.x - startPos.x) +
-                      (player.pos.z - startPos.z) * (player.pos.z - startPos.z));
+  float moved = MoveBox(player.pos, player.vel, PW, PH, dt, player.onGround);
   // fall tracking, after the move so the peak is measured on the resolved position:
   //   airborne -> remember the highest point reached
   //   grounded -> charge for the drop from that apex, then re-pin the peak to the new floor
@@ -1345,6 +1355,204 @@ static void DrawDrops() {
     DrawCubeWires(Vector3{d.pos.x, d.pos.y + bob, d.pos.z}, 0.30f, 0.30f, 0.30f,
                   Fade(BLACK, 0.35f));
   }
+}
+
+// ---------- mobs (M3 step 5) ----------
+// One entity type with a `hostile` flag instead of two structs: a passive mob and a hostile
+// mob differ only in what they want to walk towards and whether contact hurts. Splitting them
+// would duplicate the physics, the despawn rule and the drawing for zero behaviour gained.
+// ponytail: cubes, not models. Swap DrawCube for a mesh when a mob needs to look like something.
+enum MobType { MOB_SLIME = 0 };
+
+struct Mob {
+  Vector3 pos, vel;
+  float yaw = 0;
+  float health = 0;
+  bool hostile = false;
+  bool onGround = false;
+  float thinkTimer = 0;    // seconds until the next decision
+  Vector3 wish{0, 0, 0};   // horizontal direction it is walking, unit length or zero
+  float hurtFlash = 0;
+  float stun = 0;          // seconds left of knockback, during which it does not steer
+};
+static std::vector<Mob> mobs;
+
+const float MOB_HALF = 0.4f, MOB_HEIGHT = 0.8f;
+const float MOB_WALK = 2.2f;            // slower than the player, so you can always escape
+const float MOB_CHASE_SPEED = 3.4f;     // still slower than the player's 5.0
+const float MOB_SIGHT = 12.0f;          // hostile aggro range
+const float MOB_DESPAWN = 64.0f;        // further than this and it is recycled
+const float MOB_CONTACT = 1.1f;         // distance at which a hostile mob can hit
+const float MOB_ATTACK_CD = 1.0f;       // seconds between hits (Hurt's i-frames gate the rest)
+
+// A direction to wander in, chosen from the mob's own position so it needs no stored RNG.
+static Vector3 RandomWish(float seed) {
+  float a = seed * 6.2831853f;
+  return Vector3{cosf(a), 0, sinf(a)};
+}
+
+// Is there a clear line between two points, ignoring the ground the mob stands on? Used so a
+// hostile mob does not claw at a wall between it and the player. Cheap sampling, not a real
+// raycast: at mob scale a step of 0.5 blocks cannot tunnel through a 1-block wall.
+static bool MobCanSee(Vector3 from, Vector3 to) {
+  Vector3 d = Vector3Subtract(to, from);
+  float dist = Vector3Length(d);
+  if (dist < 0.001f) return true;
+  d = Vector3Scale(d, 1.0f / dist);
+  for (float t = 0.5f; t < dist; t += 0.5f)
+    if (SolidAt((int)floorf(from.x + d.x * t), (int)floorf(from.y + d.y * t),
+                (int)floorf(from.z + d.z * t)))
+      return false;
+  return true;
+}
+
+static void SpawnMob(Vector3 pos, bool hostile) {  Mob m;
+  m.pos = pos;
+  m.hostile = hostile;
+  m.health = hostile ? 8.0f : 10.0f;
+  m.yaw = (float)GetRandomValue(0, 359) * 0.0174533f;
+  m.thinkTimer = (float)GetRandomValue(0, 200) / 100.0f;   // stagger decisions, no lockstep
+  m.wish = RandomWish(m.yaw / 6.2831853f);
+  mobs.push_back(m);
+}
+
+static void UpdateMobs(float dt) {
+  Vector3 eye = {player.pos.x, player.pos.y + EYE, player.pos.z};
+  for (size_t i = 0; i < mobs.size();) {
+    Mob &m = mobs[i];
+    m.hurtFlash = fmaxf(0.0f, m.hurtFlash - dt * 3.0f);
+    m.thinkTimer -= dt;
+
+    Vector3 toPlayer = Vector3{player.pos.x - m.pos.x, 0, player.pos.z - m.pos.z};
+    float dist = Vector3Length(toPlayer);
+
+    // --- decide ---
+    if (m.thinkTimer <= 0.0f) {
+      m.thinkTimer = 1.0f + (float)GetRandomValue(0, 150) / 100.0f;
+      if (m.hostile && dist < MOB_SIGHT && !dead && MobCanSee(m.pos, eye))
+        m.wish = Vector3Scale(toPlayer, 1.0f / fmaxf(dist, 0.001f));   // chase
+      else if (GetRandomValue(0, 2) == 0)
+        m.wish = Vector3{0, 0, 0};                                     // pause, like MC's idle
+      else
+        m.wish = RandomWish((float)GetRandomValue(0, 1000) / 1000.0f);
+    }
+
+    // a chasing hostile re-aims every frame, not every think tick, or it orbits the player
+    bool chasing = m.hostile && dist < MOB_SIGHT && !dead && MobCanSee(m.pos, eye);
+    if (chasing) m.wish = Vector3Scale(toPlayer, 1.0f / fmaxf(dist, 0.001f));
+
+    // --- move ---
+    // A stun (knockback) keeps the velocity the hit gave it, so the knockback is visible
+    // instead of being overwritten by steering on the very next frame.
+    if (m.stun > 0.0f) {
+      m.stun -= dt;
+      float drag = fmaxf(0.0f, 1.0f - 8.0f * dt);   // dt-scaled, so it decays the same at any fps
+      m.vel.x *= drag;
+      m.vel.z *= drag;
+    } else {
+      float speed = chasing ? MOB_CHASE_SPEED : MOB_WALK;
+      m.vel.x = m.wish.x * speed;
+      m.vel.z = m.wish.z * speed;
+    }
+    m.vel.y -= GRAVITY * dt;
+    m.onGround = false;
+    MoveBox(m.pos, m.vel, MOB_HALF, MOB_HEIGHT, dt, m.onGround);
+    if (Vector3Length(m.wish) > 0.01f) m.yaw = atan2f(m.wish.x, m.wish.z);
+
+    // the player is not a voxel, so MoveBox cannot see them: push the mob out of your box
+    // instead of letting it stand inside your head. The push is only taken if it does not
+    // shove the mob into a wall — otherwise a mob cornered against stone would clip into it.
+    float minGap = MOB_HALF + PW;
+    if (dist > 0.001f && dist < minGap) {
+      float push = (minGap - dist) * 0.5f;
+      Vector3 sep = {m.pos.x - toPlayer.x / dist * push, m.pos.y,
+                     m.pos.z - toPlayer.z / dist * push};
+      if (!BoxCollides(sep, MOB_HALF, MOB_HEIGHT)) m.pos = sep;
+    }
+
+    // --- contact damage ---
+    // Routed through Hurt(), so the i-frame window, the creative exemption and the regen hold
+    // all apply without this function knowing about them. The LOS check matters: without it a
+    // mob standing on the far side of a 1-block wall still "touches" you. The inventory guard
+    // matters more — otherwise mobs chew through you while you are reading your own slots.
+    if (m.hostile && !invOpen && !dead && dist < MOB_CONTACT &&
+        fabsf(player.pos.y - m.pos.y) < MOB_HEIGHT + 0.5f && MobCanSee(m.pos, eye))
+      Hurt(2.0f);
+
+    // --- recycle ---
+    // ponytail: a mob outside the despawn radius is deleted, not walked home. It respawns
+    // when you come back, which is indistinguishable in play and needs no pathfinding.
+    if (dist > MOB_DESPAWN || m.health <= 0.0f) {
+      mobs.erase(mobs.begin() + (long)i);
+      continue;
+    }
+    i++;
+  }
+}
+
+// Try to place one mob on a grass surface at `dist` blocks from the player. Returns true if
+// one spawned. Samples a few rings of random angles so a mob never appears inside a wall or
+// in the air; the surface scan is the same idea as RespawnPlayer's.
+static bool TrySpawnMob(bool hostile, float minDist, float maxDist) {
+  for (int attempt = 0; attempt < 8; attempt++) {
+    float a = (float)GetRandomValue(0, 6283) / 1000.0f;
+    float d = minDist + (maxDist - minDist) * (float)GetRandomValue(0, 1000) / 1000.0f;
+    int x = (int)floorf(player.pos.x + cosf(a) * d);
+    int z = (int)floorf(player.pos.z + sinf(a) * d);
+    if (chunks.find(ChunkKey(FloorDiv(x, CX), FloorDiv(z, CZ))) == chunks.end())
+      continue;   // not generated: spawning there would put it inside unloaded air
+    for (int y = CY - 1; y >= 1; y--) {
+      unsigned char ground = GetBlockWorld(x, y, z);
+      if (ground == AIR) continue;
+      // must be a grass top with two empty cells above, or the mob is buried or on a cliff
+      if (ground != GRASS || GetBlockWorld(x, y + 1, z) != AIR ||
+          GetBlockWorld(x, y + 2, z) != AIR)
+        break;
+      SpawnMob(Vector3{x + 0.5f, (float)y + 1.001f, z + 0.5f}, hostile);
+      return true;
+    }
+  }
+  return false;
+}
+
+static void DrawMobs() {
+  for (const Mob &m : mobs) {
+    Color body = m.hostile ? Color{90, 160, 80, 255} : Color{215, 205, 190, 255};
+    if (m.hurtFlash > 0.0f) body = Color{(unsigned char)Lerp((float)body.r, 255.0f, m.hurtFlash),
+                                         (unsigned char)Lerp((float)body.g, 60.0f, m.hurtFlash),
+                                         (unsigned char)Lerp((float)body.b, 60.0f, m.hurtFlash), 255};
+    Vector3 c = {m.pos.x, m.pos.y + MOB_HEIGHT * 0.5f, m.pos.z};
+    DrawCube(c, MOB_HALF * 2, MOB_HEIGHT, MOB_HALF * 2, body);
+    DrawCubeWires(c, MOB_HALF * 2, MOB_HEIGHT, MOB_HALF * 2, Fade(BLACK, 0.4f));
+    // eyes: two dark pixels on the facing side, so a mob reads as facing somewhere
+    Vector3 fwd = {sinf(m.yaw), 0, cosf(m.yaw)};
+    Vector3 side = {-cosf(m.yaw), 0, sinf(m.yaw)};
+    for (int s = -1; s <= 1; s += 2) {
+      Vector3 e = Vector3Add(c, Vector3Add(Vector3Scale(fwd, MOB_HALF + 0.01f),
+                                           Vector3Scale(side, 0.15f * s)));
+      DrawCube(Vector3{e.x, e.y + 0.1f, e.z}, 0.08f, 0.08f, 0.08f, BLACK);
+    }
+  }
+}
+
+// Ray vs mob, for melee. Returns the index of the closest mob within `maxDist`, or -1.
+// ponytail: sphere per mob, not an AABB sweep — a mob is one cube and the crosshair is a line,
+// so the sphere is accurate enough and 10 lines shorter than an exact box test.
+static int RaycastMob(Vector3 o, Vector3 dir, float maxDist) {
+  int best = -1;
+  float bestT = maxDist;
+  for (size_t i = 0; i < mobs.size(); i++) {
+    Vector3 c = {mobs[i].pos.x, mobs[i].pos.y + MOB_HEIGHT * 0.5f, mobs[i].pos.z};
+    Vector3 oc = Vector3Subtract(c, o);
+    float t = Vector3DotProduct(oc, dir);
+    if (t < 0.0f || t > bestT) continue;
+    Vector3 closest = Vector3Add(o, Vector3Scale(dir, t));
+    if (Vector3Distance(closest, c) <= MOB_HALF + 0.25f) {
+      best = (int)i;
+      bestT = t;
+    }
+  }
+  return best;
 }
 
 // ---------- hotbar ----------
@@ -1943,6 +2151,102 @@ static int SelfTest() {
     drops.clear();
   }
 
+  // shared AABB physics: one routine serves the player and every mob, so pin the parts that
+  // a second copy would get wrong — axis order, ground detection and wall sliding.
+  {
+    Chunk *pc = LoadChunk(0, 0);
+    // clear a 5x5x6 pocket so the test does not depend on generated terrain
+    for (int x = 0; x < 5; x++)
+      for (int z = 0; z < 5; z++)
+        for (int y = 40; y < 46; y++) SetBlockWorld(x, y, z, AIR, false);
+    for (int x = 0; x < 5; x++)
+      for (int z = 0; z < 5; z++) SetBlockWorld(x, 39, z, STONE, false);
+
+    // falling onto the floor: lands exactly on top, velocity zeroed, grounded flagged
+    Vector3 p{2.5f, 44.0f, 2.5f}, v{0, 0, 0};
+    bool grounded = false;
+    for (int i = 0; i < 120; i++) {
+      v.y -= GRAVITY * (1.0f / 60.0f);
+      grounded = false;
+      MoveBox(p, v, PW, PH, 1.0f / 60.0f, grounded);
+    }
+    check(grounded && fabsf(p.y - 40.0f) < 0.01f && v.y == 0.0f,
+          "MoveBox lands a box on the floor at rest");
+
+    // a wall on +X: walking into it stops X but keeps Z, which is the whole point of per-axis
+    SetBlockWorld(4, 40, 2, STONE, false);
+    SetBlockWorld(4, 41, 2, STONE, false);
+    p = Vector3{2.5f, 40.0f, 2.5f};
+    v = Vector3{6.0f, 0, 3.0f};
+    for (int i = 0; i < 30; i++) MoveBox(p, v, PW, PH, 1.0f / 60.0f, grounded);
+    check(p.x < 4.0f - PW + 0.01f, "a wall stops the X axis");
+    check(p.z > 3.0f, "the Z axis still slides along the wall");
+    SetBlockWorld(4, 40, 2, AIR, false);
+    SetBlockWorld(4, 41, 2, AIR, false);
+
+    // a small box (mob sized) fits under a gap a player does not
+    for (int x = 0; x < 5; x++)
+      for (int z = 0; z < 5; z++) SetBlockWorld(x, 41, z, STONE, false);
+    check(BoxCollides(Vector3{2.5f, 40.0f, 2.5f}, PW, PH), "player height does not fit");
+    check(!BoxCollides(Vector3{2.5f, 40.0f, 2.5f}, MOB_HALF, MOB_HEIGHT), "mob height does fit");
+
+    for (int x = 0; x < 5; x++)
+      for (int z = 0; z < 5; z++) {
+        SetBlockWorld(x, 41, z, AIR, false);
+        SetBlockWorld(x, 39, z, AIR, false);
+      }
+    UnloadChunk(pc);
+    chunks.clear();
+  }
+
+  // mobs: contact damage routes through Hurt, and a mob dies at 0 health
+  {
+    bool wasCreative = cfg.creative;
+    cfg.creative = false;
+    mobs.clear();
+    player.health = MAX_STAT;
+    invulnTimer = 0.0f;
+    player.pos = Vector3{0.5f, 40.0f, 0.5f};
+    SpawnMob(Vector3{0.5f, 40.0f, 0.5f}, true);   // on top of the player
+    for (int i = 0; i < 120; i++) { invulnTimer = 0.0f; UpdateMobs(1.0f / 60.0f); }
+    check(player.health < MAX_STAT, "a hostile mob on contact damages the player");
+    check(mobs.size() == 1, "the mob survives inside the despawn radius");
+
+    // knockback must survive the next frame: without the stun, UpdateMobs overwrites the
+    // velocity with steering and the hit looks like it did nothing
+    mobs.clear();
+    SpawnMob(Vector3{3.5f, 40.0f, 0.5f}, true);
+    mobs[0].vel = Vector3{6.0f, 0, 0};
+    mobs[0].stun = 0.35f;
+    float startX = mobs[0].pos.x;
+    UpdateMobs(1.0f / 60.0f);
+    check(mobs[0].pos.x > startX + 0.01f, "knockback moves the mob on the frame after the hit");
+    mobs.clear();
+
+    cfg.creative = true;
+    float hp = player.health;
+    for (int i = 0; i < 120; i++) { invulnTimer = 0.0f; UpdateMobs(1.0f / 60.0f); }
+    check(player.health == hp, "creative takes no mob damage");
+
+    cfg.creative = wasCreative;
+    mobs.clear();
+    player.health = MAX_STAT;
+    invulnTimer = 0.0f;
+  }
+
+  // the melee ray picks a mob in front of the crosshair and ignores one behind it
+  {
+    mobs.clear();
+    SpawnMob(Vector3{0.5f, 40.0f, 3.5f}, true);
+    int front = RaycastMob(Vector3{0.5f, 40.5f, 0.5f}, Vector3{0, 0, 1}, 4.0f);
+    int behind = RaycastMob(Vector3{0.5f, 40.5f, 0.5f}, Vector3{0, 0, -1}, 4.0f);
+    check(front == 0, "a mob in front is hit");
+    check(behind == -1, "a mob behind is not hit");
+    check(RaycastMob(Vector3{0.5f, 40.5f, 0.5f}, Vector3{0, 0, 1}, 1.0f) == -1,
+          "range limits the melee reach");
+    mobs.clear();
+  }
+
   // tool rules: stone is gated behind the pickaxe, and a matching tool is faster
   check(BreakTime(STONE, ITEM_NONE) < 0.0f, "bare hands cannot harvest stone");
   check(BreakTime(STONE, ITEM_AXE) < 0.0f, "axe is not a pickaxe");
@@ -2093,6 +2397,21 @@ int main(int argc, char **argv) {
   GiveStarterItems();
   RefreshChunks(0, 0);
 
+  // mob spawning: passive mobs anywhere on grass near the player, hostiles further out and
+  // rarer. ponytail: spawn on a timer, not on darkness — that needs M4's light engine, and a
+  // mob that appears at night regardless of where you are is indistinguishable in play today.
+  float mobSpawnTimer = 0.0f;
+  const int MAX_MOBS = 12;
+  const float MOB_SPAWN_CD = 4.0f;
+  auto spawnTick = [&](float dt) {
+    if (cfg.creative || dead) return;
+    if ((mobSpawnTimer -= dt) > 0.0f) return;
+    mobSpawnTimer = MOB_SPAWN_CD;
+    if ((int)mobs.size() >= MAX_MOBS) return;
+    bool hostile = GetRandomValue(0, 3) == 0;   // hostiles are the minority
+    TrySpawnMob(hostile, hostile ? 14.0f : 8.0f, hostile ? 26.0f : 20.0f);
+  };
+
   // ponytail: -bench streams chunks by flying the player and reports the worst
   // per-frame work time after warm-up, the number that proves stutter is bounded.
   // Uncap FPS and use Release for a meaningful number.
@@ -2125,6 +2444,7 @@ int main(int argc, char **argv) {
       player.pos.z = 8.0f;
       player.yaw = 1.5707963f;
       player.pitch = -0.35f;   // look down at the ground so terrain fills the frame
+
     }
 
     if (!paused) {
@@ -2144,6 +2464,8 @@ int main(int argc, char **argv) {
         }
       }
       UpdateParticles(dt);
+      UpdateMobs(dt);
+      spawnTick(dt);
       UpdateDrops(dt, player.pos);
       if (swing > 0) swing = fmaxf(0.0f, swing - dt * 4.5f);
     }
@@ -2170,7 +2492,36 @@ int main(int argc, char **argv) {
       swing = 1.0f;
     }
 
-    if (!uiBlocking && hit.hit) {
+    // melee: the crosshair prefers a mob when one is in front of the block it is aiming at.
+    // One click, one hit — no mining timer on a moving target.
+    int aimedMob = uiBlocking ? -1 : RaycastMob(eye, dir, 4.0f);
+    if (aimedMob >= 0 && hit.hit) {
+      // a block between the player and the mob wins; that is what the block raycast already says
+      Vector3 mobC = {mobs[aimedMob].pos.x, mobs[aimedMob].pos.y + MOB_HEIGHT * 0.5f,
+                      mobs[aimedMob].pos.z};
+      Vector3 blkC = {(float)hit.x + 0.5f, (float)hit.y + 0.5f, (float)hit.z + 0.5f};
+      if (Vector3Distance(eye, mobC) > Vector3Distance(eye, blkC)) aimedMob = -1;
+    }
+    if (aimedMob >= 0 &&
+        (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) ||
+         GPBtnPressed(GAMEPAD_BUTTON_RIGHT_FACE_RIGHT))) {
+      Mob &m = mobs[aimedMob];
+      m.health -= 4.0f;
+      m.hurtFlash = 1.0f;
+      // knockback: away from the player, with a hop, so a hit is felt
+      Vector3 away = Vector3Normalize(Vector3{m.pos.x - player.pos.x, 0, m.pos.z - player.pos.z});
+      m.pos = Vector3Add(m.pos, Vector3Scale(away, 0.15f));
+      m.vel = Vector3Add(m.vel, Vector3{away.x * 6.0f, 4.5f, away.z * 6.0f});
+      m.stun = 0.35f;   // let the knockback play out instead of being overwritten next frame
+      PlayVaried(sfxBreak, 0.4f, 0.35f);
+      swing = 1.0f;
+      if (m.health <= 0.0f) {
+        mobs.erase(mobs.begin() + aimedMob);   // dropped items for mobs land with loot tables
+        PlayVaried(sfxJump, 0.5f, 0.4f);
+      }
+    }
+
+    if (!uiBlocking && hit.hit && aimedMob < 0) {
       if (IsMouseButtonDown(MOUSE_BUTTON_LEFT) || GetGamepadAxisMovement(GP, GAMEPAD_AXIS_RIGHT_TRIGGER) > 0.5f) {
         if (!mining || mineX != hit.x || mineY != hit.y || mineZ != hit.z) {
           mining = true;
@@ -2301,6 +2652,7 @@ int main(int argc, char **argv) {
                  MatrixTranslate((float)(kv.second->cx * CX), 0,
                                  (float)(kv.second->cz * CZ)));
     DrawParticles();
+    DrawMobs();
     DrawDrops();
     if (hit.hit && !dead)
       DrawCubeWires(Vector3{hit.x + 0.5f, hit.y + 0.5f, hit.z + 0.5f}, 1.002f,
@@ -2370,6 +2722,7 @@ int main(int argc, char **argv) {
       benchLeft--;
       if (benchLeft == 0) {
         // capture the last frame so -bench can be eyeballed, not just timed
+        for (auto &mm : mobs) TraceLog(LOG_INFO, "  mob %.1f %.1f %.1f", mm.pos.x, mm.pos.y, mm.pos.z);
         TakeScreenshot("bench.png");
         break;
       }

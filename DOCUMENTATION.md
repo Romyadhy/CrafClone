@@ -25,7 +25,7 @@ in this repo.
 12. [World generation](#12-world-generation)
 13. [Chunk lifetime and dirty tracking](#13-chunk-lifetime-and-dirty-tracking)
 14. [Chunk streaming (the stutter fix)](#14-chunk-streaming-the-stutter-fix)
-15. [Player, movement, collision](#15-player-movement-collision)
+15. [Player and mobs: movement, collision](#15-player-and-mobs-movement-collision)
 16. [Voxel raycast](#16-voxel-raycast)
 17. [Save / load](#17-save--load)
 18. [Items, mining, inventory, crafting](#18-items-mining-inventory-crafting)
@@ -42,7 +42,7 @@ in this repo.
 A single-file Minecraft-like: an infinite procedural voxel world rendered in first person,
 with walking/jumping physics, block breaking and placing, a 36-slot inventory, timed mining
 with tools and durability, a 3×3 crafting grid, and a survival loop (health/hunger, fall
-damage, apples, death and respawn).
+damage, apples, wandering and hostile mobs, death and respawn).
 
 The core idea of any voxel game:
 
@@ -55,7 +55,8 @@ The hard problems, and where this file handles them:
 |---|---|
 | Storing an effectively infinite world without infinite memory | Section 12 + 14 (chunks + streaming) |
 | Drawing millions of cubes at 60 fps | Section 11 (meshing + face culling) |
-| A player that collides believably with an array of cubes | Section 15 |
+| A player and mobs that collide believably with an array of cubes | Section 15 |
+| Creatures that walk, chase and hurt you without a second physics engine | Section 15 (mobs) |
 | Turning blocks into items, tools and recipes without a second data model | Section 18 (one id space) |
 
 ---
@@ -1062,7 +1063,7 @@ queues, neighbours-complete gate) is a clean way to get it right.
 
 ---
 
-## 15. Player, movement, collision
+## 15. Player and mobs: movement, collision
 
 ### The struct and constants
 
@@ -1102,27 +1103,35 @@ const float WALK = 5.0f, FLY_SPEED = 14.0f, SENS = 0.003f;
 These are **all hand-tuned for feel, not derived from physics.** That is normal and correct;
 game feel is empirically calibrated. They are the constants to tweak.
 
-### `SolidAt`, `CollidesAt`, `AABBOverlapsBlock`
+### `SolidAt`, `BoxCollides`, `CollidesAt`, `AABBOverlapsBlock`
 
 ```cpp
 static bool SolidAt(int x, int y, int z) { return GetBlockWorld(x, y, z) != AIR; }
 
-static bool CollidesAt(Vector3 p) {
+// Box-vs-voxel test for any AABB: the player is 0.6 x 1.8, mobs are smaller.
+static bool BoxCollides(Vector3 p, float halfW, float height) {
   const float e = 0.001f;
-  int x0 = (int)floorf(p.x - PW), x1 = (int)floorf(p.x + PW - e);
-  int y0 = (int)floorf(p.y),        y1 = (int)floorf(p.y + PH - e);
-  int z0 = (int)floorf(p.z - PW),   z1 = (int)floorf(p.z + PW - e);
+  int x0 = (int)floorf(p.x - halfW), x1 = (int)floorf(p.x + halfW - e);
+  int y0 = (int)floorf(p.y),         y1 = (int)floorf(p.y + height - e);
+  int z0 = (int)floorf(p.z - halfW), z1 = (int)floorf(p.z + halfW - e);
   for (int x = x0; x <= x1; x++)
     for (int y = y0; y <= y1; y++)
       for (int z = z0; z <= z1; z++)
         if (SolidAt(x, y, z)) return true;
   return false;
 }
+
+static bool CollidesAt(Vector3 p) { return BoxCollides(p, PW, PH); }
 ```
 
-`CollidesAt` is the core collision test: does a player box centered at `p` overlap any solid
-voxel? It converts the box's min/max corners into the **integer range of voxels it touches**
-and checks each one.
+`BoxCollides` is the core collision test: does a box of a given size, centered at `p`, overlap
+any solid voxel? It converts the box's min/max corners into the **integer range of voxels it
+touches** and checks each one.
+
+The sizes are **parameters, not constants**, because the player and the mobs share this test.
+A mob is 0.8 wide and 0.8 tall, so it fits under gaps the player cannot — and a second copy of
+this loop is how a mob ends up falling through a floor the player stands on. `CollidesAt` is
+kept as a two-line wrapper so the player's call sites read the same as before.
 
 The `const float e = 0.001f` is an epsilon shrink on the max side. This matters: if the
 player's max edge lands exactly on an integer boundary, `floorf` would include the *next*
@@ -1242,32 +1251,42 @@ That "reset, then let collision confirm contact" ordering is what makes jumping 
 would run at different speeds on different hardware (and after the FPS cap change in the
 bench mode).
 
-**Per-axis collision resolution:**
+**Per-axis collision resolution — `MoveBox`:**
 
 ```cpp
-for (int axis = 0; axis < 3; axis++) {
-  float d = axis == 0 ? player.vel.x * dt
-                      : axis == 1 ? player.vel.z * dt
-                                  : player.vel.y * dt;
-  if (d == 0) continue;
-  Vector3 old = player.pos;
-  if (axis == 0) player.pos.x += d;
-  else if (axis == 1) player.pos.z += d;
-  else player.pos.y += d;
-  if (CollidesAt(player.pos)) {
-    player.pos = old;
-    if (axis == 0) player.vel.x = 0;
-    else if (axis == 1) player.vel.z = 0;
-    else {
-      if (d < 0) player.onGround = true;
-      player.vel.y = 0;
+static float MoveBox(Vector3 &pos, Vector3 &vel, float halfW, float height, float dt,
+                     bool &onGround) {
+  Vector3 start = pos;
+  for (int axis = 0; axis < 3; axis++) {
+    float d = axis == 0 ? vel.x * dt : axis == 1 ? vel.z * dt : vel.y * dt;
+    if (d == 0) continue;
+    Vector3 old = pos;
+    if (axis == 0) pos.x += d;
+    else if (axis == 1) pos.z += d;
+    else pos.y += d;
+    if (BoxCollides(pos, halfW, height)) {
+      pos = old;
+      if (axis == 0) vel.x = 0;
+      else if (axis == 1) vel.z = 0;
+      else {
+        if (d < 0) onGround = true;
+        vel.y = 0;
+      }
     }
   }
+  return sqrtf((pos.x - start.x) * (pos.x - start.x) + (pos.z - start.z) * (pos.z - start.z));
 }
 ```
 
 **This is the standard simple voxel collision, and the per-axis split is the reason it
 works.** The algorithm: move along one axis, test; if it collides, undo that axis only.
+
+It is a free function taking the position, velocity and box size by reference rather than a
+method on `Player`, because **the player and every mob use the same routine.** Mobs are shorter
+and narrower, which is why the size is a parameter. The alternative — a second copy of this
+loop inside `UpdateMobs` — is how mobs end up sticking to corners the player slides past, or
+falling through a floor, after someone fixes one copy and forgets the other. The shared
+version cannot drift.
 
 Why per-axis: if you moved all three axes at once and tested, a collision on any axis would
 undo the whole move — so walking into a wall would also cancel your horizontal slide along it,
@@ -1277,7 +1296,7 @@ collision on X does not affect Z. That is what lets you press into a wall and sl
 The axes are ordered X, Z, then **Y last** on purpose:
 
 - Y last means `onGround` is determined after horizontal motion, which is what you want.
-- `if (d < 0) player.onGround = true` — only downward motion sets grounded. Moving *up* into
+- `if (d < 0) onGround = true` — only downward motion sets grounded. Moving *up* into
   a ceiling must not mark you as standing on the floor.
 
 This is `vel = 0` on the blocked axis rather than a bounce or a slide-projection; for this
@@ -1318,10 +1337,8 @@ piece of state to reset in three places. The cost is one no-op call per frame.
 **Return value:**
 
 ```cpp
-Vector3 startPos = player.pos;
-// ... per-axis move and resolve ...
-float moved = sqrtf((pos.x-startPos.x)*(pos.x-startPos.x) + (pos.z-startPos.z)*(pos.z-startPos.z));
-return moved;
+// in UpdatePlayer, after the velocity and jump logic:
+float moved = MoveBox(player.pos, player.vel, PW, PH, dt, player.onGround);
 ```
 
 `UpdatePlayer` returns the **horizontal distance actually travelled**, which is not the same as
@@ -1359,7 +1376,7 @@ Four rules, in the order they matter:
 1. **Hunger always drains**, at a base rate plus a per-unit-of-distance term. Standing still is
    cheap but not free — otherwise hunger would never move in a game where the player idles.
 2. **Starving at 0 hunger costs health.** Health is the reserve that runs out; reaching 0 is
-   now terminal — see "death has no consequence yet" in §22 for how `Die()` is wired.
+   now terminal — see §22 for how `Die()` is wired.
 3. **Regen needs a nearly full belly** (`hunger >= 18` of 20) and charges hunger for the HP it
    restores. Without the gate, healing would be free and hunger meaningless; without the cost,
    a player could stand at 18 hunger forever and never need food.
@@ -1474,6 +1491,120 @@ toggle back.
 **What is not here:** drowning. The plan item pairs it with fall damage, but it needs a water
 block to detect ("head cell is water") and water is M4. Shipped without it rather than inventing
 a water concept in the damage step.
+
+### Mobs: one struct, one flag
+
+```cpp
+enum MobType { MOB_SLIME = 0 };
+
+struct Mob {
+  Vector3 pos, vel;
+  float yaw = 0;
+  float health = 0;
+  bool hostile = false;
+  bool onGround = false;
+  float thinkTimer = 0;    // seconds until the next decision
+  Vector3 wish{0, 0, 0};   // horizontal direction it is walking, unit length or zero
+  float hurtFlash = 0;
+};
+```
+
+**One entity type with a `hostile` flag, not two structs.** A passive mob and a hostile mob
+differ in exactly two places: what they walk towards, and whether touching them hurts. Two
+types would duplicate the physics, the despawn rule, the melee hit reaction and the drawing, and
+every one of those copies is a place where the two drift apart. The flag costs one branch per
+frame and keeps all the shared behaviour in one function.
+
+A mob is **0.8 × 0.8 × 0.8** (`MOB_HALF`, `MOB_HEIGHT`) — deliberately shorter than the player,
+so a mob can walk under a 1-block gap that stops you, and `BoxCollides` proves it.
+
+**`UpdateMobs`, in order:**
+
+1. **Think on a timer.** `thinkTimer` counts down from 1–2.5 s, staggered per mob at spawn
+   (`GetRandomValue`), so a group does not all turn at once. Each decision is: chase if hostile
+   and within `MOB_SIGHT`, else pause one time in three, else pick a random heading.
+2. **Chase re-aims every frame**, not every think tick. A mob that only re-aims every second
+   walks in a straight line past you and orbits; re-aiming per frame with a constant speed
+   makes it close the distance.
+3. **Move with `MoveBox`**, gravity included — the same function the player uses.
+4. **Contact damage** through `Hurt(2.0f)`.
+5. **Recycle** past `MOB_DESPAWN` (64 m) or at 0 health.
+
+Speeds: `MOB_WALK` 2.2, `MOB_CHASE_SPEED` 3.4, against the player's 5.0. **A mob is always
+slower than you**, which is the design constraint that makes a chase survivable rather than a
+death sentence — you can break line of sight or simply outrun one.
+
+`MobCanSee` is a sampled line walk at 0.5-block steps, not a raycast. At mob scale a 0.5 step
+cannot tunnel through a 1-block wall, and it is ten lines instead of a second DDA. It exists
+because **without it a mob on the far side of a wall still "touches" you** — the distance check
+alone is not enough.
+
+Two guards on contact damage, both found while wiring it:
+
+- **`MobCanSee`** — no damage through a wall.
+- **`!invOpen`** — no damage while the inventory is open. Without it, mobs chew through you
+  while you are reading your own slots, which is the worst possible moment.
+
+Both sit in `UpdateMobs` rather than in `Hurt`, because they are about *this source*, not about
+taking damage in general. `Hurt` still owns i-frames, the creative exemption and the regen hold.
+
+**Melee.** `RaycastMob` is a sphere test per mob against the view ray (closest wins), and the
+**block raycast wins ties**: if a block is closer than the mob's centre, `aimedMob` is dropped.
+That one comparison is what stops you punching through a wall at a mob behind it. A hit is
+4 damage, knockback away from the player plus a hop, and `hurtFlash` for feedback. One click is
+one hit — no mining timer on a moving target.
+
+**Knockback needs a `stun` timer.** The hit sets `vel` away from you, but `UpdateMobs` assigns
+`vel.x/vel.z` from the wish direction every frame — so without a flag, the knockback is
+overwritten on the very next frame and the hit looks like it did nothing. `stun` 0.35 s keeps
+the hit velocity and decays it with `1 - 8·dt` (dt-scaled, so it feels the same at any frame
+rate), then steering resumes. `-selftest` pins the frame-after-the-hit movement.
+
+**The mob is pushed out of the player.** `MoveBox` only knows voxels, so a chasing mob would
+otherwise stand inside your head. A minimum-gap push separates them, and the push is only
+applied if it does not put the mob inside a wall — otherwise a mob cornered against stone would
+clip into it.
+
+`RaycastMob` returns an index into `mobs`, so the hit code and the erase both use the same
+index. Erasing from `mobs` in the hit handler is safe because the loop over mobs that frame has
+already finished.
+
+### Mob spawning
+
+```cpp
+auto spawnTick = [&](float dt) {
+  if (cfg.creative || dead) return;
+  if ((mobSpawnTimer -= dt) > 0.0f) return;
+  mobSpawnTimer = MOB_SPAWN_CD;
+  if ((int)mobs.size() >= MAX_MOBS) return;
+  bool hostile = GetRandomValue(0, 3) == 0;
+  TrySpawnMob(hostile, hostile ? 14.0f : 8.0f, hostile ? 26.0f : 20.0f);
+};
+```
+
+`TrySpawnMob` samples up to 8 random points in a ring around the player and accepts one only if
+**the chunk is generated, the ground is grass, and there are two empty cells above it.** Each of
+those three checks prevents a specific bad spawn:
+
+- unloaded chunk → the mob would stand in air that is really a mountain;
+- not grass → mobs on a cliff face or a treetop;
+- not two empty cells → a mob buried in the terrain or inside a tree.
+
+The surface scan mirrors `RespawnPlayer`'s, which is the same problem: find the first solid
+block from the top.
+
+`MOB_SPAWN_CD` 4 s, `MAX_MOBS` 12, hostiles 1 in 4 and spawned further out (14–26 m) than
+passives (8–20 m) so one does not appear on top of you. **Timer-based, not darkness-based:**
+darkness needs M4's light engine. A mob that appears at night regardless of where you are is
+indistinguishable in play today and 40 lines cheaper.
+
+**Despawn, not pathing home.** Past 64 m a mob is deleted. It respawns when you come back, which
+is indistinguishable in play and needs no pathfinding — and it bounds the vector so a long
+session cannot grow it without limit.
+
+**What is not here:** pathfinding. A mob pressed against a 1-block step stops; it does not jump
+it. Loot on death, and burning in daylight, are likewise missing — both are content, not
+physics.
 
 ---
 
@@ -2206,8 +2337,9 @@ second assertion is the entire point of the i-frame window: same call, no effect
 would damage twice.
 
 The last pair pins the creative guard. It is in `Hurt` rather than at the call site on purpose:
-`UpdatePlayer` is where the fall lands, but it is not where the *rule* belongs, and a mob coming
-in M3 would have to repeat the check.
+`UpdatePlayer` is where the fall lands, but it is not where the *rule* belongs, and every future
+source would have to repeat the check. Mob contact damage calls `Hurt` too, and gets the guard
+for free — which is exactly why the choke point exists.
 
 The wiring itself (`fallPeakY` tracking and the landing call inside `UpdatePlayer`) is not
 unit-tested — it reads input and needs a world. It was verified once with a temporary probe that
@@ -2267,6 +2399,61 @@ check(fabsf(fallPeakY - player.pos.y) < 1e-4f, "respawn clears the fall peak (no
 
 The second one pins the bug that the refactor fixed: `fallPeakY` must be re-pinned to the
 respawn Y, or the next landing charges for a drop the player never made.
+
+### 19.4 M3 checks: shared physics and mobs
+
+`MoveBox` is used by the player and every mob, so its checks pin the behaviour a second copy
+would get wrong:
+
+```cpp
+// drop a box onto a cleared stone floor for 2 s
+check(grounded && fabsf(p.y - 40.0f) < 0.01f && v.y == 0.0f,
+      "MoveBox lands a box on the floor at rest");
+```
+
+Landing at rest means *exactly* on the surface, not sunk and not hovering, with `vel.y` zeroed
+and `onGround` set. A sign error in the `d < 0` test, or a missing `vel.y = 0`, shows up here
+immediately.
+
+```cpp
+check(p.x < 4.0f - PW + 0.01f, "a wall stops the X axis");
+check(p.z > 3.0f, "the Z axis still slides along the wall");
+```
+
+The second check is the one that matters: it fails if the loop were rewritten to test all axes
+at once, which is the classic way to make a player stick to walls.
+
+```cpp
+check(BoxCollides(Vector3{2.5f, 40.0f, 2.5f}, PW, PH), "player height does not fit");
+check(!BoxCollides(Vector3{2.5f, 40.0f, 2.5f}, MOB_HALF, MOB_HEIGHT), "mob height does fit");
+```
+
+Same position, same 1-block gap, two box sizes, opposite answers — the proof that the size is
+really a parameter and mobs really are shorter.
+
+Mob behaviour is checked against `UpdateMobs` itself, with the real `Hurt` path:
+
+```cpp
+SpawnMob(Vector3{0.5f, 40.0f, 0.5f}, true);   // on top of the player
+for (int i = 0; i < 120; i++) { invulnTimer = 0.0f; UpdateMobs(1.0f / 60.0f); }
+check(player.health < MAX_STAT, "a hostile mob on contact damages the player");
+```
+
+`invulnTimer` is cleared each iteration so the i-frame window cannot mask a missing hit. Then
+the same loop in creative must leave health untouched, and `RaycastMob` is checked front
+(hit), behind (miss) and out of range (miss). Zeroing `MOB_CONTACT` makes the first check fail,
+which was verified by hand — a test that cannot fail is not a test.
+
+```cpp
+mobs[0].vel = Vector3{6.0f, 0, 0};
+mobs[0].stun = 0.35f;
+UpdateMobs(1.0f / 60.0f);
+check(mobs[0].pos.x > startX + 0.01f, "knockback moves the mob on the frame after the hit");
+```
+
+This one pins the bug it was written after: with `stun` removed, `UpdateMobs` overwrites the
+hit velocity from the wish direction and the knockback never happens. The check was confirmed
+to fail by forcing the stun branch off.
 
 ---
 
@@ -2352,6 +2539,17 @@ ProcessQueues();
 Streaming only reacts to **chunk boundary crossings** (`pcx != lastCX`), not every frame —
 rebuilding the load queue every frame would be wasteful. `ProcessQueues` is called every
 frame to spend the budget.
+
+**World tick** (inside the paused check, after the player moves): `UpdateParticles`,
+`UpdateMobs`, `spawnTick`, `UpdateDrops`. Order is not arbitrary — the mob update reads the
+player's resolved position, and `spawnTick` runs after `UpdateMobs` so a mob killed this frame
+does not count against the cap. `spawnTick` is a lambda rather than a function because it needs
+`mobSpawnTimer`, `cfg.creative` and `dead`, which are all locals of `main`; passing them would be
+three parameters to save nothing.
+
+**Mob updates are skipped while paused** along with everything else, so a pause menu is a real
+pause. That is also why `!invOpen` is needed on contact damage: opening the inventory does not
+stop the world, so a mob would otherwise keep hitting you through the UI.
 
 ```cpp
 Vector3 eye = {player.pos.x, player.pos.y + EYE, player.pos.z};
@@ -2587,6 +2785,8 @@ architecture is deliberately simplified in specific, documented places.**
 | One durability value for all tools | No material tiers | Per-material max damage. |
 | Recipes are exact 3×3 patterns, bounding-box normalized, horizontally mirrored | No shapeless recipes, no tags/ingredient alternatives | Ingredient tags (`any_plank`), recipe JSON. |
 | `MatchRecipe` is a linear scan over 5 recipes | O(recipes) whenever the crafting grid changes | Hash the normalized grid into a map. |
+| Mobs are cubes, one type, no pathfinding | A mob stops at a 1-block step; no loot; timer spawning | `MobType` table, meshes, A*/flow-field pathing, drop tables, light-level spawning. |
+| Mob knockback is a velocity impulse + 0.35 s stun | No momentum transfer, no distance fall-off | Impulse scaled by the attacker's velocity and the mob's mass. |
 
 ### The honest summary
 
@@ -2669,6 +2869,25 @@ is deliberate — a per-material/per-block table is a 3-line change to `ToolMaxD
 `WearTool` once tiers (stone/iron) exist. Writing it before there is a second tier would be
 guessing at numbers.
 
+### Known ceiling — mobs are cubes, and there is no pathfinding
+
+`MOB_SLIME` is the only `MobType`; passive vs hostile is a bool on one `Mob` struct. A mob is a
+cube with two dark eye pixels, not a model. It stops against a 1-block step instead of jumping
+it, is deleted rather than walked home past 64 m, spawns on a 4 s timer rather than on low light,
+and drops no loot when killed. Each of those is a named shortcut with a known upgrade:
+
+| Shortcut | Upgrade |
+|---|---|
+| Cube bodies, one type | a `MobType` table + a small mesh per type |
+| No pathfinding | A* or a flow field over the chunk's walkable cells |
+| Despawn past 64 m | walk home, needs the pathfinding first |
+| Timer spawning | light-level spawning (needs M4's light engine) |
+| No loot | a drop table per `MobType` |
+| No daylight burn | light check per mob per second |
+
+The physics underneath is **not** a shortcut: mobs call the player's own `MoveBox`, so they
+slide along walls, fall with gravity and stand on floors exactly as you do.
+
 ### Known ceiling — no inventory persistence
 
 `world.dat` stores block edits only. The inventory, hotbar selection and crafting grid are
@@ -2687,7 +2906,8 @@ That refactor fixed a real bug: the old void reset teleported to `{8, 60, 8}` an
 teleport itself. `RespawnPlayer()` scans the surface first and zeroes the peak.
 
 Remaining ceiling: no death *message* (the last damage source is not tracked) and no respawn
-animation. Both want a `deathCause` string, worth adding once mobs exist.
+animation. Mobs now exist, so the `deathCause` string has a real second caller — a mob hit and
+a fall both end the same screen today.
 
 ### Known ceiling — one food item, one food source
 
@@ -2751,22 +2971,29 @@ None of these affect behaviour.
 
 ## 23. Build and verify
 
-```powershell
+Requires CMake ≥ 3.16 and a C++17 compiler. raylib is vendored for Windows; on Linux/macOS
+install it from your package manager (`pacman -S raylib`, `apt install libraylib-dev`,
+`brew install raylib`).
+
+```bash
 # configure (Release is required for meaningful perf)
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 
 # build
 cmake --build build
 
-# run
-.\build\bin\CrafClone.exe
+# run  (Windows: .\build\bin\CrafClone.exe)
+./build/bin/CrafClone
 
 # run the correctness self-test
-.\build\bin\CrafClone.exe -selftest      # exit code 0 = pass
+./build/bin/CrafClone -selftest      # exit code 0 = pass
 
 # run the streaming performance benchmark
-.\build\bin\CrafClone.exe -bench         # prints worst streaming frame time
+./build/bin/CrafClone -bench         # prints worst streaming frame time
 ```
+
+`CMakeLists.txt` defaults to `Release` when no build type is given, so a plain
+`cmake -S . -B build` is already a usable build.
 
 ### Controls
 
@@ -2778,7 +3005,7 @@ cmake --build build
 | `Ctrl` | Down (fly only) |
 | `F` | Toggle fly / walk |
 | Left click | Break block (hold — mining takes time) |
-| Right click | Place selected block |
+| Right click | Place selected block / eat food |
 | `1`–`9`, wheel | Select hotbar slot |
 | `E` | Inventory + 3×3 crafting |
 | `C` | Toggle creative mode |
@@ -2793,7 +3020,14 @@ cmake --build build
   regenerates health (and burns hunger doing it); at 0 hunger you start losing health.
 - **Falls hurt.** The first 3 blocks of any drop are free, then 1 HP per block — a 12-block drop
   costs 9. The screen edges flash red when a hit lands, and regeneration pauses for a moment
-  after it. Falls are the only damage source so far; 0 HP does not yet kill you.
+  after it. Falls, starvation and hostile mobs are the damage sources so far; at 0 HP you drop
+  everything, see a death screen and respawn at the world spawn.
+- **Food.** Apples drop from leaves (1 in 8). Right-click while holding one to restore 4 hunger.
+  It refuses to eat when you are full, so a misclick cannot waste a stack.
+- **Mobs.** Passive mobs wander; hostile ones chase you from 12 m out and hit for 2 HP on
+  contact. A click on one hits for 4 and knocks it back — two hits kills a hostile. They are
+  always slower than you (3.4 vs 5.0 blocks/s), so a chase is survivable. They spawn on grass
+  near you, cap at 12, and vanish past 64 m.
 
 - **Mining takes time.** Hold LMB on a block; a bar under the crosshair fills. Releasing or
   looking away resets it. Layers: leaves 0.25 s, dirt/sand/grass 0.55 s, wood/plank 1.6 s,
@@ -2826,8 +3060,11 @@ cmake --build build
 | `src/main.cpp` | The entire game |
 | `CMakeLists.txt` | Build config (C++17, links raylib + Windows libs) |
 | `libs/raylib/` | Vendored raylib |
-| `plan.md` | The step-by-step build plan |
-| `checklist.md` | Completed steps, ceilings, backlog |
-| `PlanM.md` | Status ledger of every plan item (done/pending/edited/deleted/deferred) |
+| `plan.md` | The step-by-step build plan (local only, in `.private/`) |
+| `checklist.md` | Completed steps, ceilings, backlog (local only, in `.private/`) |
+| `PlanM.md` | Status ledger of every plan item (local only, in `.private/`) |
+| `ROADMAP.md` | Forward milestones (local only, in `.private/`) |
 | `DOCUMENTATION.md` | This file |
-| `world.dat` | Saved edits (created at runtime) |
+| `docs/screenshot.png` | Screenshot for the README |
+| `world.dat` | Saved edits (created at runtime, git-ignored) |
+| `settings.txt` | Persisted settings (created at runtime, git-ignored) |
