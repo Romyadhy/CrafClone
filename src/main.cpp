@@ -712,17 +712,74 @@ static void PlayVaried(Sfx &s, float vol, float pitchJitter) {
 }
 
 // ---------- gamepad helpers ----------
-// ponytail: gamepad 0 only, no rebinding. Axis deadzones baked in.
-static const int GP = 0;             // gamepad index
+// ponytail: first available gamepad (0..3), no rebinding. Axis deadzone baked in.
+static int gpIdx = -1;               // active gamepad index (-1 = none)
 static const float GP_DEAD = 0.15f;  // stick deadzone (0..1)
-static const float GP_LOOK = 40.0f;  // right-stick look speed multiplier — raise to look faster, lower to slow down
+static const float GP_LOOK = 2.6f;   // right-stick look speed (rad/s at default sensitivity)
+static bool gpPrevLT = false, gpPrevRT = false, gpLT = false, gpRT = false;
+
+static bool NameHasCI(const char *hay, const char *needle) {
+  if (!hay || !needle) return false;
+  for (const char *h = hay; *h; h++) {
+    const char *a = h, *b = needle;
+    while (*a && *b && ((*a | 32) == (*b | 32))) { a++; b++; }
+    if (!*b) return true;
+  }
+  return false;
+}
+
+static bool gpLoggedScan = false;
+
+static int GamepadScore(int i) {
+  const char *name = GetGamepadName(i);
+  if (!name) return 0;
+  if (NameHasCI(name, "touchpad") || NameHasCI(name, "mouse") || NameHasCI(name, "trackpoint") ||
+      NameHasCI(name, "keyboard") || NameHasCI(name, "consumer") || NameHasCI(name, "system control") ||
+      NameHasCI(name, " kb "))
+    return 0;
+  if (NameHasCI(name, "x-box") || NameHasCI(name, "xbox") || NameHasCI(name, "gamepad") ||
+      NameHasCI(name, "controller") || NameHasCI(name, "dualshock") || NameHasCI(name, "dualsense") ||
+      NameHasCI(name, "playstation") || NameHasCI(name, "shanwan") || NameHasCI(name, "8bitdo"))
+    return 2;
+  return GetGamepadAxisCount(i) >= 4 ? 1 : 0;
+}
+
+static void UpdateGamepad() {
+  int prev = gpIdx;
+  if (gpIdx < 0 || !IsGamepadAvailable(gpIdx)) {
+    int best = -1, bestScore = 0;
+    for (int i = 0; i < 16; i++) {
+      if (!IsGamepadAvailable(i)) continue;
+      int sc = GamepadScore(i);
+      if (!gpLoggedScan)
+        TraceLog(LOG_INFO, "GAMEPAD %d found: \"%s\" (axes=%d, score=%d)", i,
+                 GetGamepadName(i), GetGamepadAxisCount(i), sc);
+      if (sc > bestScore) { bestScore = sc; best = i; }
+    }
+    gpIdx = best;
+    gpLoggedScan = true;
+  }
+  if (gpIdx != prev) {
+    if (gpIdx >= 0) TraceLog(LOG_INFO, "GAMEPAD %d connected: %s", gpIdx, GetGamepadName(gpIdx));
+    else            TraceLog(LOG_INFO, "GAMEPAD %d disconnected", prev);
+  }
+  gpPrevLT = gpLT;
+  gpPrevRT = gpRT;
+  gpLT = gpIdx >= 0 && (IsGamepadButtonDown(gpIdx, GAMEPAD_BUTTON_LEFT_TRIGGER_2) ||
+                        GetGamepadAxisMovement(gpIdx, GAMEPAD_AXIS_LEFT_TRIGGER) > 0.5f);
+  gpRT = gpIdx >= 0 && (IsGamepadButtonDown(gpIdx, GAMEPAD_BUTTON_RIGHT_TRIGGER_2) ||
+                        GetGamepadAxisMovement(gpIdx, GAMEPAD_AXIS_RIGHT_TRIGGER) > 0.5f);
+}
 
 static inline float GPAxis(int axis) {
-  float v = GetGamepadAxisMovement(GP, axis);
+  if (gpIdx < 0) return 0.0f;
+  float v = GetGamepadAxisMovement(gpIdx, axis);
   return fabsf(v) > GP_DEAD ? v : 0.0f;
 }
-static inline bool GPBtn(int btn)        { return IsGamepadButtonDown(GP, btn); }
-static inline bool GPBtnPressed(int btn) { return IsGamepadButtonPressed(GP, btn); }
+static inline bool GPBtn(int btn)        { return gpIdx >= 0 && IsGamepadButtonDown(gpIdx, btn); }
+static inline bool GPBtnPressed(int btn) { return gpIdx >= 0 && IsGamepadButtonPressed(gpIdx, btn); }
+static inline bool GPTrigDown(bool right)    { return right ? gpRT : gpLT; }
+static inline bool GPTrigPressed(bool right) { return right ? (gpRT && !gpPrevRT) : (gpLT && !gpPrevLT); }
 
 // ---------- player ----------
 struct Player {
@@ -871,8 +928,7 @@ static Vector3 RightVec(float yaw) {
 // returns horizontal world-units actually moved (used for hunger drain)
 static float UpdatePlayer(float dt) {
   Vector2 md = GetMouseDelta();
-  // ponytail: right stick look; GP_LOOK multiplier defined near the gamepad helpers block (~L651)
-  float gpLookScale = cfg.sensitivity * GP_LOOK;
+  float gpLookScale = GP_LOOK * (cfg.sensitivity / SENS) * dt;
   player.yaw   -= md.x * cfg.sensitivity + GPAxis(GAMEPAD_AXIS_RIGHT_X) * gpLookScale;
   player.pitch -= md.y * cfg.sensitivity + GPAxis(GAMEPAD_AXIS_RIGHT_Y) * gpLookScale;
   player.pitch = fmaxf(-1.5f, fminf(1.5f, player.pitch));
@@ -2541,6 +2597,7 @@ int main(int argc, char **argv) {
 
   while (!WindowShouldClose()) {
     float dt = fminf(GetFrameTime(), 0.05f);
+    UpdateGamepad();
 
     if (IsKeyPressed(KEY_ESCAPE) || GPBtnPressed(GAMEPAD_BUTTON_MIDDLE_RIGHT)) {
       if (invOpen) {                         // Esc closes the inventory before the pause menu
@@ -2605,7 +2662,7 @@ int main(int argc, char **argv) {
 
     // M3 step 3: eating. Right-click a food item anywhere (no target needed) and it restores
     // hunger. Placing still works because food is not a block item.
-    if (!uiBlocking && IsMouseButtonPressed(MOUSE_BUTTON_RIGHT) &&
+    if (!uiBlocking && (IsMouseButtonPressed(MOUSE_BUTTON_RIGHT) || GPTrigPressed(false)) &&
         EatFood(inv[hotbarSel], player.hunger)) {
       PlayVaried(sfxStep, 0.35f, 0.15f);
       swing = 1.0f;
@@ -2622,8 +2679,7 @@ int main(int argc, char **argv) {
       if (Vector3Distance(eye, mobC) > Vector3Distance(eye, blkC)) aimedMob = -1;
     }
     if (aimedMob >= 0 &&
-        (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) ||
-         GPBtnPressed(GAMEPAD_BUTTON_RIGHT_FACE_RIGHT))) {
+        (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) || GPTrigPressed(true))) {
       Mob &m = mobs[aimedMob];
       m.health -= 4.0f;
       m.hurtFlash = 1.0f;
@@ -2641,7 +2697,7 @@ int main(int argc, char **argv) {
     }
 
     if (!uiBlocking && hit.hit && aimedMob < 0) {
-      if (IsMouseButtonDown(MOUSE_BUTTON_LEFT) || GetGamepadAxisMovement(GP, GAMEPAD_AXIS_RIGHT_TRIGGER) > 0.5f) {
+      if (IsMouseButtonDown(MOUSE_BUTTON_LEFT) || GPTrigDown(true)) {
         if (!mining || mineX != hit.x || mineY != hit.y || mineZ != hit.z) {
           mining = true;
           mineX = hit.x; mineY = hit.y; mineZ = hit.z;
@@ -2680,7 +2736,7 @@ int main(int argc, char **argv) {
         mining = false;
         mineT = 0.0f;
       }
-      if (IsMouseButtonPressed(MOUSE_BUTTON_RIGHT) || GPBtnPressed(GAMEPAD_BUTTON_LEFT_TRIGGER_2)) {
+      if (IsMouseButtonPressed(MOUSE_BUTTON_RIGHT) || GPTrigPressed(false)) {
         ItemStack &held = inv[hotbarSel];
         bool canPlace = IsBlockItem(held.item) && (cfg.creative || held.count > 0);
         if (canPlace && GetBlockWorld(hit.px, hit.py, hit.pz) == AIR &&
