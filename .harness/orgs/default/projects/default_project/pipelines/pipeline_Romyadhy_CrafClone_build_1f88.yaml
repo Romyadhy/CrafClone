@@ -1,0 +1,30 @@
+pipeline:
+  id: pipeline_Romyadhy_CrafClone_build_1f88
+  name: pipeline_Romyadhy_CrafClone_build_1f88
+  stages:
+    - name: Build
+      id: build
+      runtime: cloud
+      platform:
+        os: linux
+        arch: amd64
+      clone:
+        enabled: true
+      cache:
+        enabled: true
+      steps:
+        - name: Build Project
+          id: build_project
+          run:
+            shell: bash
+            script: |-
+              sudo apt-get update -qq
+              sudo apt-get install -y -qq cmake g++ libraylib-dev
+              cmake --version
+              g++ --version
+              mkdir -p build
+              cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+              cmake --build build --parallel
+              ls -la build/bin/
+  tags:
+    onboarding: "true"
